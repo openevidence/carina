@@ -23,7 +23,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
       - name: Run core & safety pytest suite
-        run: pytest -v tests/test_bam_header_bounds.py tests/test_inmem_memory_safety.py tests/test_trio_hapmer.py tests/test_carina.py
+        run: pytest -v tests/test_bam_header_bounds.py tests/test_fastx_framing.py tests/test_inmem_memory_safety.py tests/test_trio_hapmer.py tests/test_carina.py
 
   unit-v10-py:
     strategy:

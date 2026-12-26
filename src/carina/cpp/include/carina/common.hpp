@@ -262,6 +262,14 @@ static inline bool gz_readline(gzFile gz, std::string& line, std::vector<char>& 
     }
 }
 
+// Read the SEQ, '+' and QUAL lines after an '@' header. Returns false on a truncated or misframed
+// record (missing '+' separator or |QUAL| != |SEQ|) so callers fail closed instead of dropping reads.
+static inline bool gz_read_fastq_body(gzFile gz, std::string& seq, std::string& qual, std::vector<char>& buf) {
+    if (!gz_readline(gz, seq, buf)) return false;
+    if (!gz_readline(gz, qual, buf) || qual.empty() || qual[0] != '+') return false;
+    gz_readline(gz, qual, buf); // leaves qual empty at EOF
+    return qual.size() == seq.size();
+}
 
 static inline bool gz_read_exact(gzFile gz, void* dst, size_t n) {
     uint8_t* p = static_cast<uint8_t*>(dst);
@@ -420,25 +428,22 @@ static inline bool read_fastq_file(const std::string& path, std::vector<std::pai
     if (!gz) return false;
     gzbuffer(gz, 1 << 20);
     std::vector<char> buf(65536);
-    std::string line, seq, qual;
+    std::string line, seq;
+    bool bad_rec = false;
     while (gz_readline(gz, line, buf)) {
         if (line.empty()) continue;
         if (line[0] == '@') {
-            std::string s, p, q;
-            if (!gz_readline(gz, s, buf)) break;
-            if (!gz_readline(gz, p, buf)) break;
-            if (!gz_readline(gz, q, buf)) break;
-            if (s.empty()) continue;
-            s = normalize_seq_keep_n(s);
-            if (q.size() != s.size()) q.assign(s.size(), 'I');
-            out.emplace_back(std::move(s), std::move(q));
+            do {
+                if (line.empty()) continue;
+                std::string s, q;
+                if (line[0] != '@' || !gz_read_fastq_body(gz, s, q, buf)) { bad_rec = true; break; }
+                if (s.empty()) continue;
+                s = normalize_seq_keep_n(s);
+                out.emplace_back(std::move(s), std::move(q));
+            } while (gz_readline(gz, line, buf));
+            break;
         } else if (line[0] == '>') {
             // FASTA record (possibly multi-line)
-            if (!seq.empty()) {
-                seq = normalize_seq_keep_n(seq);
-                out.emplace_back(seq, std::string(seq.size(), 'I'));
-                seq.clear();
-            }
             while (gz_readline(gz, line, buf)) {
                 if (line.empty()) continue;
                 if (line[0] == '>') {
@@ -447,15 +452,21 @@ static inline bool read_fastq_file(const std::string& path, std::vector<std::pai
                         out.emplace_back(seq, std::string(seq.size(), 'I'));
                         seq.clear();
                     }
+                } else if (line[0] == '@') {
+                    bad_rec = true; // FASTQ record inside FASTA
+                    break;
                 } else {
                     seq += line;
                 }
             }
-            if (!seq.empty()) {
+            if (!bad_rec && !seq.empty()) {
                 seq = normalize_seq_keep_n(seq);
                 out.emplace_back(seq, std::string(seq.size(), 'I'));
                 seq.clear();
             }
+            break;
+        } else {
+            bad_rec = true;
             break;
         }
     }
@@ -463,8 +474,8 @@ static inline bool read_fastq_file(const std::string& path, std::vector<std::pai
     gzerror(gz, &gz_err);
     bool eof_ok = (gzeof(gz) != 0) && (gz_err == Z_OK || gz_err == Z_STREAM_END);
     int close_rc = gzclose(gz);
-    if (!eof_ok || close_rc != Z_OK) {
-        std::cerr << "[ERROR] Corrupt or truncated compressed input: " << path << "\n";
+    if (bad_rec || !eof_ok || close_rc != Z_OK) {
+        std::cerr << "[ERROR] Corrupt or truncated input: " << path << "\n";
         return false;
     }
     return true;

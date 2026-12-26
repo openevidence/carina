@@ -451,16 +451,21 @@ static inline HpcSpectrum estimate_hpc_spectrum_from_file_masked(const std::stri
     if (!gz) return bad;
     gzbuffer(gz, 4 << 20);
     std::vector<char> buf(65536);
-    std::string line, seq, plus, qual;
+    std::string line, seq, qual;
     HpcSpectrumAccumulator acc(mask);
     bool trunc = false;
     while (carina::gz_readline(gz, line, buf)) {
         if (line.empty()) continue;
         if (line[0] == '@') {
-            if (!carina::gz_readline(gz, seq, buf) ||
-                !carina::gz_readline(gz, plus, buf) ||
-                !carina::gz_readline(gz, qual, buf)) { trunc = true; break; }
-            if (!seq.empty()) acc.add_seq(seq.data(), seq.size());
+            do {
+                if (line.empty()) continue;
+                if (line[0] != '@' || !carina::gz_read_fastq_body(gz, seq, qual, buf)) {
+                    trunc = true;
+                    break;
+                }
+                if (!seq.empty()) acc.add_seq(seq.data(), seq.size());
+            } while (carina::gz_readline(gz, line, buf));
+            break;
         } else if (line[0] == '>') {
             seq.clear();
             while (carina::gz_readline(gz, line, buf)) {
@@ -468,11 +473,17 @@ static inline HpcSpectrum estimate_hpc_spectrum_from_file_masked(const std::stri
                 if (line[0] == '>') {
                     if (!seq.empty()) acc.add_seq(seq.data(), seq.size());
                     seq.clear();
+                } else if (line[0] == '@') {
+                    trunc = true; // FASTQ record inside FASTA
+                    break;
                 } else {
                     seq += line;
                 }
             }
-            if (!seq.empty()) acc.add_seq(seq.data(), seq.size());
+            if (!trunc && !seq.empty()) acc.add_seq(seq.data(), seq.size());
+            break;
+        } else {
+            trunc = true;
             break;
         }
     }

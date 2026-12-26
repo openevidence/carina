@@ -106,21 +106,27 @@ static PeekFileResult peek_seq_file(const std::string& rp, size_t geom_span_bp) 
     if (!gz) return res;
     gzbuffer(gz, 1 << 20);
     std::vector<char> buf(65536);
-    std::string line, seq, plus, qual;
+    std::string line, seq, qual;
     bool file_has_long = false;
+    bool bad_rec = false;
     size_t file_seen = 0;
     while (gz_readline(gz, line, buf)) {
         if (line.empty()) continue;
         if (line[0] == '@') {
-            if (!gz_readline(gz, seq, buf)) break;
-            if (!gz_readline(gz, plus, buf)) break;
-            if (!gz_readline(gz, qual, buf)) break;
-            if (seq.empty()) continue;
-            ++file_seen;
-            if (seq.size() >= geom_span_bp) {
-                file_has_long = true;
-                break;
-            }
+            do {
+                if (line.empty()) continue;
+                if (line[0] != '@' || !gz_read_fastq_body(gz, seq, qual, buf)) {
+                    bad_rec = true;
+                    break;
+                }
+                if (seq.empty()) continue;
+                ++file_seen;
+                if (seq.size() >= geom_span_bp) {
+                    file_has_long = true;
+                    break;
+                }
+            } while (gz_readline(gz, line, buf));
+            break;
         } else if (line[0] == '>') {
             size_t slen = 0;
             while (gz_readline(gz, line, buf)) {
@@ -131,25 +137,28 @@ static PeekFileResult peek_seq_file(const std::string& rp, size_t geom_span_bp) 
                         if (slen >= geom_span_bp) { file_has_long = true; break; }
                     }
                     slen = 0;
+                } else if (line[0] == '@') {
+                    bad_rec = true;
+                    break;
                 } else {
                     slen += line.size();
                 }
             }
-            if (!file_has_long && slen > 0) {
+            if (!bad_rec && !file_has_long && slen > 0) {
                 ++file_seen;
                 if (slen >= geom_span_bp) file_has_long = true;
             }
             break;
         } else {
-            gzclose(gz);
-            return res;
+            bad_rec = true;
+            break;
         }
     }
     int gz_err = Z_OK;
     gzerror(gz, &gz_err);
     bool eof_bad = !file_has_long && (gzeof(gz) == 0 || (gz_err != Z_OK && gz_err != Z_STREAM_END));
     int cl = gzclose(gz);
-    if (eof_bad || (!file_has_long && cl != Z_OK)) return res;
+    if (bad_rec || eof_bad || (!file_has_long && cl != Z_OK)) return res;
     res.ok = true;
     res.n_seen = file_seen;
     res.has_long = file_has_long;
@@ -427,6 +436,10 @@ int main(int argc, char** argv) {
         struct stat st{};
         if (::stat(fq1.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
             const carina::v10::HpcSpectrum spec = carina::v10::estimate_hpc_spectrum_from_file(fq1);
+            if (!spec.ok) {
+                std::cerr << "[ERROR] Corrupt or truncated input: " << fq1 << "\n";
+                return 2;
+            }
             auto est_b2_budget = [&](uint64_t& est_bytes, uint64_t& eff_rle) {
                 // Uncompacted Branch 2B uses ~32 B/base; above Pre-EC coverage saturation (K_CAP = 120x),
                 // raw input stays compact (~4 B/base) while active EC/graph depth is capped at ~120x.

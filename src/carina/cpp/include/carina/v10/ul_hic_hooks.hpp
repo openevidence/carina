@@ -210,15 +210,10 @@ public:
                     if (pending_.empty()) continue;
                 }
                 if (pending_[0] != '@') { err_ = true; return false; }
-                std::string plus, qual;
-                if (!carina::gz_readline(gz_, seq_out, buf_) ||
-                    !carina::gz_readline(gz_, plus, buf_) ||
-                    !carina::gz_readline(gz_, qual, buf_)) {
+                std::string qual;
+                if (!carina::gz_read_fastq_body(gz_, seq_out, qual, buf_)) {
                     err_ = true;
-                    return false;
-                }
-                if (plus.empty() || plus[0] != '+' || qual.size() != seq_out.size()) {
-                    err_ = true;
+                    seq_out.clear();
                     return false;
                 }
                 ++n_records_;
@@ -244,6 +239,11 @@ public:
                     pending_ = line_;
                     has_pending_ = true;
                     break;
+                }
+                if (line_[0] == '@') {
+                    err_ = true;
+                    seq_out.clear();
+                    return false;
                 }
                 seq_out.append(line_);
             }

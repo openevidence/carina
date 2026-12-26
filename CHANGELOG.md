@@ -125,7 +125,7 @@ Measured on v0.3.0 single-sample and v0.4.0 trio benchmarks.
 - A diploid chain whose heterozygous bubbles span < 2% of its length is emitted as one copy (seen only on *E. coli* ONT among tested genomes).
 - A replicon below ~3× beside a 60× replicon loses coverage (2× beside 60×: 87% → 67%; ≥ 3× stays within 2 points). An 8× minor strain beside a 60× strain at 1% divergence drops 68% → 52%.
 - Tetraploid HiFi: 98.4% mean (96.0% min) hap-mer completeness with 0 misassemblies (NGA50 95.2 kb) vs hifiasm 238 kb.
-- Unwritable `--gfa` or `--stats` paths warn without failing; truncated plain FASTQ is parsed up to the last complete record (truncated `.gz` exits with code 2); single-read inputs give an empty FASTA with exit code 0.
+- Unwritable `--gfa` or `--stats` paths warn without failing; truncated or misframed FASTQ/FASTA (plain or `.gz`) exits with code 2; single-read inputs give an empty FASTA with exit code 0.
 
 ### Trio and duo phasing
 
