@@ -1106,7 +1106,7 @@ static inline void extract_rle_canon_syncmers(
         }
     }
 
-    out.reserve((size_t)n * 2 / (size_t)W + 16);
+    out.reserve((size_t)n * 22 / 100 + 16);
     uint32_t kf = 0, kr = 0;
     for (int i = 0; i < n; ++i) {
         uint32_t b = (uint32_t)base2code(rle_bases[i]) & 3u;

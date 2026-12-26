@@ -934,9 +934,9 @@ def test_extmem_reads2_or_short_only_fails_loudly(tmp_path: Path) -> None:
         capture_output=True,
     )
     assert p2.returncode != 0
-    # In-memory path rejects --primary (external-memory-only output) rather than silently ignoring it
+    # Short-read path rejects --primary; high-accuracy long-read default CLI supports --primary via auto-routing
     p3 = subprocess.run(
-        [str(core), "--reads", str(fq_l), "--out", str(tmp_path / "o3.fa"), "--primary", str(tmp_path / "pri.fa")],
+        [str(core), "--reads", str(fq_s), "--out", str(tmp_path / "o3.fa"), "--primary", str(tmp_path / "pri.fa")],
         capture_output=True,
     )
     assert p3.returncode != 0
@@ -1228,9 +1228,20 @@ def test_ambiguous_n_iupac_reverse_complement_bit_exact_invariance(tmp_path: Pat
     assert h_in_orig == hashlib.sha256((tmp_path / "in_rc.fa").read_bytes()).hexdigest()
     assert h_in_orig == hashlib.sha256((tmp_path / "in_shuf.fa").read_bytes()).hexdigest()
 
-    # External-memory long-read engine: orig == global RC
-    r_ext_orig = assemble(fq_orig, tmp_path / "ext_orig.fa", external_mem=True, threads=4)
-    r_ext_rc = assemble(fq_rc, tmp_path / "ext_rc.fa", external_mem=True, threads=4)
+    # External-memory long-read engine splits on maximal N/IUPAC runs (keeping >= 605 bp segments)
+    # rather than fabricating 'A' bases: test reads with NNNNN + isolated N (segments >= 1.5 kb).
+    reads_n_ext = []
+    for name, seq, qual in raw_reads:
+        arr = list(seq)
+        arr[2000:2005] = list("NNNNN")
+        arr[3500] = "N"
+        reads_n_ext.append((name, "".join(arr), qual))
+    fq_ext_o = tmp_path / "ext_n_orig.fq"
+    fq_ext_r = tmp_path / "ext_n_rc.fq"
+    _write_fq(fq_ext_o, reads_n_ext)
+    _write_fq(fq_ext_r, [(n, _rc_iupac(s), q[::-1]) for n, s, q in reads_n_ext])
+    r_ext_orig = assemble(fq_ext_o, tmp_path / "ext_orig.fa", external_mem=True, threads=4)
+    r_ext_rc = assemble(fq_ext_r, tmp_path / "ext_rc.fa", external_mem=True, threads=4)
     assert r_ext_orig.n_contigs >= 1 and r_ext_orig.total_bp >= 35000
     assert (
         hashlib.sha256((tmp_path / "ext_orig.fa").read_bytes()).hexdigest()
@@ -1310,7 +1321,8 @@ def test_ambiguous_n_iupac_reverse_complement_bit_exact_invariance(tmp_path: Pat
         [core, "--reads", str(all_n_fq), "--out", str(tmp_path / "all_n_ext.fa"), "--external-mem"],
         capture_output=True, text=True,
     )
-    assert p_ext_n.returncode == 2
+    assert p_ext_n.returncode == 0
+    assert (tmp_path / "all_n_ext.fa").read_text(encoding="utf-8") == ""
 
 
 def test_reads2_symmetry_and_empty_input_validation(tmp_path: Path) -> None:
@@ -1361,14 +1373,14 @@ def test_reads2_symmetry_and_empty_input_validation(tmp_path: Path) -> None:
         [core, "-1", str(empty_fq), "--maternal", str(empty_fq), "-o", str(tmp_path / "b6.fa")],
         [core, "-1", str(empty_fq), "--paternal", str(bad_gz), "-o", str(tmp_path / "b7.fa")],
         [core, "-1", str(empty_fq), "--hap1-yak", str(bad_y1), "--hap2-yak", str(bad_y2), "-o", str(tmp_path / "b8.fa")],
-        [core, "-1", str(empty_fq), "--primary", str(tmp_path / "b9.pri.fa"), "-o", str(tmp_path / "b9.fa")],
+        [core, "-1", str(long_bam), "--primary", str(tmp_path / "b9.pri.fa"), "-o", str(tmp_path / "b9.fa")],
         [core, "-1", str(empty_fq), "-2", str(empty_fq), "--external-mem", "-o", str(tmp_path / "b10.fa")],
         [core, "-1", str(empty_fq), "--maternal", str(long_fq), "--external-mem", "-o", str(tmp_path / "b11.fa")],
         [core, "-1", str(garbage_txt), "-o", str(tmp_path / "b12.fa")],
         [core, "-1", str(empty_fq), "-2", str(garbage_txt), "-o", str(tmp_path / "b13.fa")],
         [core, "-1", str(long_bam), "-2", str(short_fq), "-o", str(tmp_path / "b14.fa")],
         [core, "-1", str(long_bam), "--hap1-yak", str(bad_y1), "-o", str(tmp_path / "b15.fa")],
-        [core, "-1", str(long_fq), "--primary", str(tmp_path / "b16.pri.fa"), "-o", str(tmp_path / "b16.fa")],
+        [core, "-1", str(short_fq), "--primary", str(tmp_path / "b16.pri.fa"), "-o", str(tmp_path / "b16.fa")],
     ]
     for cmd in bad_cmds:
         proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -1687,9 +1699,9 @@ def test_ext_store_full_corpus_2d_regime_separation(tmp_path: Path) -> None:
     fq1 = tmp_path / "ext_eqlen.fq"
     _write_fq(fq1, [(f"H_{i}", sq, "I" * len(sq)) for i, (_, sq, _) in enumerate(hifi)] +
                    [(f"O_{i}", sq, "I" * len(sq)) for i, (_, sq, _) in enumerate(ont)])
-    # 2. >50,000-read clean library (100,000 x 150 bp on 2-Mb genome = 7.5x total vs 3.75x in 50k subsample)
-    g2 = _rand_dna(rng, 2000000)
-    short_r = _sample_reads(rng, [g2], cov=7.5, rlen=150, err=0.001, circular=True)
+    # 2. >50,000-read clean long-read library (60,000 x 700 bp on 5.6-Mb genome = 7.5x total; >= 605 bp N-split floor)
+    g2 = _rand_dna(rng, 5600000)
+    short_r = _sample_reads(rng, [g2], cov=7.5, rlen=700, err=0.001, circular=True)
     fq2 = tmp_path / "ext_100k.fq"
     _write_fq(fq2, short_r)
 
@@ -1970,7 +1982,7 @@ def test_pre_ec_thin_sampling_high_gbp_preserves_genome(tmp_path: Path) -> None:
     ec_p.write_text(ec_s.replace("uint32_t pre_shift = 4; // 1/16 minimum", "uint32_t pre_shift = 9; // emulated >=8.6 Gbp", 1))
     bin_p = tmp_path / "carina_thin9"
     subprocess.run(
-        [cxx, "-O2", "-std=c++20", *_cxx_omp_flags(), f"-I{tmp_path / 'inc'}", str(src_root / "src" / "main.cpp"), "-o", str(bin_p), "-lz"],
+        [cxx, "-O2", "-std=c++20", *_cxx_omp_flags(), f"-I{tmp_path / 'inc'}", f"-I{src_root / 'include'}", str(src_root / "src" / "main.cpp"), "-o", str(bin_p), "-lz"],
         check=True,
     )
     rng = np.random.default_rng(7723)
@@ -1992,3 +2004,98 @@ def test_pre_ec_thin_sampling_high_gbp_preserves_genome(tmp_path: Path) -> None:
     assert "Pre-EC windowed quality-first backbone saturation" not in p.stderr
     tot_bp = sum(len(ln.strip()) for ln in out_fa.read_text().splitlines() if ln.strip() and not ln.startswith(">"))
     assert tot_bp >= int(0.98 * len(g)), f"thin sampling deleted genome: {tot_bp} vs {len(g)}"
+
+def _named_ctgs(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    name = ""
+    for line in path.read_text().splitlines():
+        if line.startswith(">"):
+            name = line[1:].split()[0]
+            out[name] = ""
+        else:
+            out[name] += line.strip()
+    return out
+
+
+
+def test_unphased_joins_are_listed(tmp_path: Path) -> None:
+    """Every place where the haplotypes are joined by guess is in the BED file; cut there, all pieces are true sequence."""
+    rng = np.random.default_rng(40414)
+    left, same, right = _rand_dna(rng, 90000), _rand_dna(rng, 45000), _rand_dna(rng, 90000)
+    # Long runs in the homozygous stretch, which polishing shortens or lengthens.
+    same = "".join(same[i : i + 900] + "ACGT"[(i // 900) % 4] * 9 for i in range(0, len(same), 900))
+    h1 = left + same + right
+    h2 = _mutate(rng, left, 0.003) + same + _mutate(rng, right, 0.003)
+    reads = _sample_reads(rng, [h1, h2], cov=20.0, rlen=12000, err=0.001, circular=False)
+    fq, bed = tmp_path / "r.fq", tmp_path / "joins.bed"
+    _write_fq(fq, reads)
+    res = assemble(fq, tmp_path / "all.fa", out_hap1=tmp_path / "h1.fa", out_hap2=tmp_path / "h2.fa", out_unphased_joins=bed, external_mem=True, threads=4)
+    assert res.unphased_joins_path == bed
+    contigs = {name: seq for f in ("all.fa", "h1.fa", "h2.fa") for name, seq in _named_ctgs(tmp_path / f).items()}
+    rows = [line.split("\t") for line in bed.read_text().splitlines()]
+    # One guess, in both haplotypes, named as in every file that holds them.
+    assert len(contigs) == 4 and {r[0] for r in rows} == set(contigs) and len(rows) == 4 and {r[3] for r in rows} == {"join_1"}, rows
+    truth = [h1, h2, _revcomp(h1), _revcomp(h2)]
+    for name, beg, end, _ in rows:
+        seq, a, b = contigs[name], int(beg), int(end)
+        assert 0 <= a < b <= len(seq)
+        inside = seq[a:b]
+        assert inside in same or _revcomp(inside) in same, "the stretch reaches beyond the homozygous sequence"
+        cut = (a + b) // 2
+        for piece in (seq[1500:cut], seq[cut:-1500]):  # the ends of a contig are covered thinly
+            assert any(piece in t for t in truth), "a piece is not true sequence of one haplotype"
+
+
+
+def test_unphased_joins_empty_where_nothing_is_guessed(tmp_path: Path) -> None:
+    """Without a homozygous stretch longer than the reads no join is guessed; other engines refuse the option."""
+    rng = np.random.default_rng(40415)
+    h1 = _rand_dna(rng, 80000)
+    reads = _sample_reads(rng, [h1, _mutate(rng, h1, 0.005)], cov=20.0, rlen=10000, err=0.001, circular=False)
+    fq, bed = tmp_path / "r.fq", tmp_path / "joins.bed"
+    _write_fq(fq, reads)
+    assemble(fq, tmp_path / "all.fa", out_unphased_joins=bed, external_mem=True, threads=4)
+    assert bed.exists() and bed.read_text() == ""
+    noisy = tmp_path / "noisy.fq"  # these go to the engine for noisy reads
+    _write_fq(noisy, _sample_reads(rng, [h1], cov=20.0, rlen=10000, err=0.05, circular=False))
+    with pytest.raises(RuntimeError, match="unphased-joins"):
+        assemble(noisy, tmp_path / "x.fa", out_unphased_joins=bed, threads=2)
+
+
+
+def test_fixed_limit_fail_fast_and_alln_primary(tmp_path: Path) -> None:
+    """Verify deterministic RLIMIT_AS exit-2 fail-fast guard and all-N --primary refusal without --external-mem."""
+    import os, resource
+
+    core = str(CarinaAssembler(threads=1).core_bin)
+    # 1. All-N without --external-mem + --primary must exit 2 immediately (no auto-switch)
+    all_n_fq = tmp_path / "all_n_pri.fq"
+    _write_fq(all_n_fq, [(f"n{i}", "N" * 1000, "I" * 1000) for i in range(10)])
+    p_pri = subprocess.run(
+        [core, "--reads", str(all_n_fq), "--out", str(tmp_path / "o.fa"), "--primary", str(tmp_path / "p.fa"), "--threads", "1"],
+        capture_output=True, text=True,
+    )
+    assert p_pri.returncode == 2
+
+    # 2. 20 Mb high-error random-sequence FASTQ (emp_eps_hpc > 0.005 -> in-memory engine; 640 MiB est > 512 MiB RLIMIT_AS)
+    #    must exit 2 and cite --external-mem
+    big_fq = tmp_path / "big20m.fq"
+    rng_lim = np.random.default_rng(1494)
+    bases_lim = np.frombuffer(b"ACGT", dtype=np.uint8)
+    with big_fq.open("w", encoding="utf-8") as fh:
+        for i in range(20000):
+            seq = bases_lim[rng_lim.integers(0, 4, size=1000)].tobytes().decode("ascii")
+            fh.write(f"@r{i}\n{seq}\n+\n{'I' * 1000}\n")
+    lim_bytes = 512 * 1024 * 1024
+    env = dict(os.environ, OMP_NUM_THREADS="1")
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    if hard == resource.RLIM_INFINITY or hard >= lim_bytes:
+        p_lim = subprocess.run(
+            [core, "--reads", str(big_fq), "--out", str(tmp_path / "big.fa"), "--threads", "1"],
+            capture_output=True, text=True, env=env,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (lim_bytes, hard)),
+        )
+        assert p_lim.returncode == 2, f"Expected exit 2, got {p_lim.returncode}: {p_lim.stderr}"
+        assert "--external-mem" in p_lim.stderr
+        assert "est_b2_gib=" in p_lim.stderr and "limit_gib=" in p_lim.stderr
+

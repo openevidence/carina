@@ -2,9 +2,12 @@
 
 #include "carina/common.hpp"
 #include "carina/em_regime.hpp"
+#include "carina/packed_runs.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -270,46 +273,27 @@ public:
 
     void decode_rle(uint32_t rid, carina::RLESeq& out) const {
         const auto& rm = meta[rid];
-        uint32_t len = rm.len;
-        out.raw_len = (int)len;
-        out.bases.clear(); out.runs.clear();
-        if (len == 0) return;
-        out.bases.reserve(rm.rle_len + 4);
-        out.runs.reserve(rm.rle_len + 4);
-        const uint8_t* p = mmap_ptr_ + rm.byte_off;
-        static constexpr char LUT[4] = {'A', 'C', 'G', 'T'};
-        uint8_t cur = p[0] & 3u;
-        uint32_t cnt = 1;
-        for (uint32_t i = 1; i < len; ++i) {
-            uint8_t b = (p[i >> 2] >> ((i & 3u) << 1)) & 3u;
-            if (b == cur && cnt < 65000u) ++cnt;
-            else { out.bases.push_back(LUT[cur]); out.runs.push_back((uint16_t)cnt); cur = b; cnt = 1; }
-        }
-        out.bases.push_back(LUT[cur]);
-        out.runs.push_back((uint16_t)cnt);
+        packed_runs::decode<false>(rm.len ? mmap_ptr_ + rm.byte_off : nullptr, rm.len, rm.rle_len, out);
     }
 
     void decode_rle_rc(uint32_t rid, carina::RLESeq& out) const {
         const auto& rm = meta[rid];
-        uint32_t len = rm.len;
-        out.raw_len = (int)len;
-        out.bases.clear(); out.runs.clear();
-        if (len == 0) return;
-        out.bases.reserve(rm.rle_len + 4);
-        out.runs.reserve(rm.rle_len + 4);
-        const uint8_t* p = mmap_ptr_ + rm.byte_off;
-        static constexpr char CLUT[4] = {'T', 'G', 'C', 'A'};
-        uint32_t last = len - 1;
-        uint8_t cur = (p[last >> 2] >> ((last & 3u) << 1)) & 3u;
-        uint32_t cnt = 1;
-        for (uint32_t i = 1; i < len; ++i) {
-            uint32_t idx = last - i;
-            uint8_t b = (p[idx >> 2] >> ((idx & 3u) << 1)) & 3u;
-            if (b == cur && cnt < 65000u) ++cnt;
-            else { out.bases.push_back(CLUT[cur]); out.runs.push_back((uint16_t)cnt); cur = b; cnt = 1; }
-        }
-        out.bases.push_back(CLUT[cur]);
-        out.runs.push_back((uint16_t)cnt);
+        packed_runs::decode<true>(rm.len ? mmap_ptr_ + rm.byte_off : nullptr, rm.len, rm.rle_len, out);
+    }
+
+    // This mapping is read-only. Advise only strictly interior full pages so
+    // boundary pages shared with concurrent neighbour chunks stay resident.
+    void release_reads(uint32_t first, uint32_t last) const noexcept {
+        static const long page = ::sysconf(_SC_PAGESIZE);
+        if (!mmap_ptr_ || page <= 0) return;
+        const uint64_t pg = (uint64_t)page;
+        const uint64_t beg = meta[first].byte_off;
+        const uint64_t end = meta[last].byte_off + (uint64_t(meta[last].len) + 3) / 4;
+        if (beg >= end || end > mmap_size_) return;
+        const uint64_t from = ((beg + pg - 1) / pg) * pg;
+        const uint64_t to = (end / pg) * pg;
+        if (from < to && to <= mmap_size_)
+            ::madvise((void*)(mmap_ptr_ + from), (size_t)(to - from), MADV_DONTNEED);
     }
 
     void release_page_cache() const {
@@ -348,6 +332,42 @@ private:
     }
 };
 
+// For commutative read sweeps only. Reorder the work, not the read ids or
+// sequences: nearby file offsets share pages and leave the working set
+// together at the end of each scheduling chunk.
+class ReadWindows {
+    const PackedReadStore& store_;
+    std::vector<uint32_t> order_;
+    size_t chunk_;
+    bool contiguous_;
+
+    struct Range {
+        const PackedReadStore& store;
+        const uint32_t *lo, *hi;
+        bool release;
+        const uint32_t* begin() const { return lo; }
+        const uint32_t* end() const { return hi; }
+        ~Range() { if (release && lo < hi) store.release_reads(*lo, hi[-1]); }
+    };
+
+public:
+    ReadWindows(const PackedReadStore& store, size_t chunk, const std::vector<uint32_t>* subset = nullptr)
+        : store_(store), order_(subset ? subset->size() : store.size()), chunk_(chunk), contiguous_(subset == nullptr) {
+        if (chunk_ == 0) throw std::invalid_argument("Read window size must be positive");
+        if (subset) order_ = *subset;
+        else std::iota(order_.begin(), order_.end(), 0u);
+        std::sort(order_.begin(), order_.end(), [&](uint32_t a, uint32_t b) {
+            return store.meta[a].byte_off < store.meta[b].byte_off;
+        });
+    }
+
+    size_t size() const { return order_.size() / chunk_ + (order_.size() % chunk_ != 0); }
+    Range operator[](size_t i) const {
+        const size_t lo = i * chunk_, hi = std::min(order_.size(), lo + chunk_);
+        return {store_, order_.data() + lo, order_.data() + hi, contiguous_};
+    }
+};
+
 // =============================================================================
 // Parallel Batch Streaming FASTQ/FASTA(.gz) Loader
 // =============================================================================
@@ -364,19 +384,21 @@ static inline bool stream_load_packed_reads(
         return false;
     }
 
-    struct RawRecIn { std::string seq; std::string qual; };
+    // Split input reads on maximal contiguous non-ACGT ('N'/IUPAC) runs BEFORE canonicalization
+    // (100% RC-invariant) and keep only unambiguous segments >= kMinSegBp (matching GEOM_SPAN_BP).
+    // Quality strings are discarded so the external-memory engine is strictly quality-invariant.
+    constexpr size_t kMinSegBp = 605;
     struct PackedRecOut {
         std::vector<uint8_t> packed;
         uint32_t len = 0;
         uint32_t rle_len = 0;
-        float mean_q = 20.0f;
         bool flipped = false;
         carina::Hash128 h;
     };
     const size_t BATCH_SZ = 8192;
-    std::vector<RawRecIn> batch_in;
+    std::vector<std::string> batch_in;
     batch_in.reserve(BATCH_SZ);
-    std::vector<PackedRecOut> batch_out;
+    std::vector<std::vector<PackedRecOut>> batch_out;
 
     auto flush_batch = [&]() {
         if (batch_in.empty()) return;
@@ -384,24 +406,44 @@ static inline bool stream_load_packed_reads(
         batch_out.resize(B);
         #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 64)
         for (size_t i = 0; i < B; ++i) {
-            std::string s = carina::normalize_seq_keep_n(batch_in[i].seq);
-            float mq = batch_in[i].qual.empty() ? 20.0f : (float)carina::compute_mean_q(batch_in[i].qual);
-            std::string rc = carina::revcomp_keep_n(s);
-            bool flipped = false;
-            if (rc < s) { s.swap(rc); flipped = true; }
-            for (char& c : s) { if (c == 'N') c = 'A'; }
-            PackedRecOut pr;
-            pr.len = (uint32_t)s.size();
-            pr.mean_q = mq;
-            pr.flipped = flipped;
-            pr.h = fast_hash_seq128(s);
-            pr.rle_len = pack_dna_2bit(s, pr.packed);
-            batch_out[i] = std::move(pr);
+            auto& dst = batch_out[i];
+            dst.clear();
+            const std::string& raw = batch_in[i];
+            const size_t L = raw.size();
+            size_t pos = 0;
+            while (pos < L) {
+                while (pos < L) {
+                    const char c = raw[pos];
+                    if (c == 'A' || c == 'a' || c == 'C' || c == 'c' ||
+                        c == 'G' || c == 'g' || c == 'T' || c == 't') break;
+                    ++pos;
+                }
+                const size_t sb = pos;
+                while (pos < L) {
+                    const char c = raw[pos];
+                    if (!(c == 'A' || c == 'a' || c == 'C' || c == 'c' ||
+                          c == 'G' || c == 'g' || c == 'T' || c == 't')) break;
+                    ++pos;
+                }
+                if (pos - sb < kMinSegBp) continue;
+                std::string s = carina::normalize_seq_keep_n(raw.substr(sb, pos - sb));
+                std::string rc = carina::revcomp_keep_n(s);
+                bool flipped = false;
+                if (rc < s) { s.swap(rc); flipped = true; }
+                PackedRecOut pr;
+                pr.len = (uint32_t)s.size();
+                pr.flipped = flipped;
+                pr.h = fast_hash_seq128(s);
+                pr.rle_len = pack_dna_2bit(s, pr.packed);
+                dst.push_back(std::move(pr));
+            }
         }
         for (size_t i = 0; i < B; ++i) {
-            const auto& pr = batch_out[i];
-            store.append_packed(pr.packed.data(), pr.packed.size(),
-                                pr.len, pr.rle_len, pr.mean_q, 0, pr.flipped, pr.h, 0);
+            for (const auto& pr : batch_out[i]) {
+                store.append_packed(pr.packed.data(), pr.packed.size(),
+                                    pr.len, pr.rle_len, 0.0f, 0, pr.flipped, pr.h, 0);
+            }
+            batch_out[i].clear();
         }
         batch_in.clear();
     };
@@ -429,12 +471,13 @@ static inline bool stream_load_packed_reads(
                     break;
                 }
                 if (!seq.empty()) {
-                    batch_in.push_back({std::move(seq), std::move(qual)});
+                    qual.clear();
+                    batch_in.push_back(std::move(seq));
                     if (batch_in.size() >= BATCH_SZ) flush_batch();
                 }
             } else if (line[0] == '>') {
                 if (!seq.empty()) {
-                    batch_in.push_back({std::move(seq), ""});
+                    batch_in.push_back(std::move(seq));
                     seq.clear();
                     if (batch_in.size() >= BATCH_SZ) flush_batch();
                 }
@@ -442,7 +485,7 @@ static inline bool stream_load_packed_reads(
                     if (line.empty()) continue;
                     if (line[0] == '>') {
                         if (!seq.empty()) {
-                            batch_in.push_back({std::move(seq), ""});
+                            batch_in.push_back(std::move(seq));
                             seq.clear();
                             if (batch_in.size() >= BATCH_SZ) flush_batch();
                         }
@@ -451,7 +494,7 @@ static inline bool stream_load_packed_reads(
                     }
                 }
                 if (!seq.empty()) {
-                    batch_in.push_back({std::move(seq), ""});
+                    batch_in.push_back(std::move(seq));
                     seq.clear();
                 }
                 break;
@@ -647,43 +690,57 @@ public:
         return key;
     }
 
-    // Derive sequencing-error valley floor and high-copy repeat ceiling from the full
-    // multiplicity histogram of one YAK\2 file (distinct-count valley + occurrence-mass median).
-    static std::pair<int, int> calibrate_yak_bounds(const std::string& path, size_t n_bkt, int cbits) {
-        const uint64_t cmask = (1ULL << cbits) - 1ULL;
-        const int max_possible = (int)std::min<uint64_t>(cmask, 0x7FFFFFFFULL);
-        FILE* fp = std::fopen(path.c_str(), "rb");
-        if (!fp) return {1, max_possible};
-        if (std::fseek(fp, 16, SEEK_SET) != 0) { std::fclose(fp); return {1, max_possible}; }
-        constexpr size_t HIST_MAX = 4096;
-        std::vector<uint64_t> hist_mass(HIST_MAX, 0);
-        std::vector<uint64_t> hist_cnt(HIST_MAX, 0);
-        uint64_t total_mass = 0, ge5_mass = 0;
-        std::vector<uint64_t> buf;
-        for (size_t b = 0; b < n_bkt; ++b) {
-            uint32_t hdr[2];
-            if (std::fread(hdr, 4, 2, fp) != 2) { std::fclose(fp); return {1, max_possible}; }
-            buf.resize(hdr[1]);
-            if (hdr[1] > 0 && std::fread(buf.data(), 8, hdr[1], fp) != hdr[1]) { std::fclose(fp); return {1, max_possible}; }
-            for (uint64_t raw : buf) {
-                uint64_t c = raw & cmask;
-                if (c > 0) {
-                    total_mass += c;
-                    if (c >= 5) ge5_mass += c;
-                    size_t bi = (size_t)std::min<uint64_t>(c, HIST_MAX - 1);
-                    hist_mass[bi] += c;
-                    hist_cnt[bi] += 1;
-                }
+    static constexpr int kMaxYakLoadThreads = 16; // bounds concurrent per-bucket sort buffers (~42 MB/thread) on wide nodes
+
+    static bool pread_exact(int fd, void* dst, size_t n, uint64_t off) noexcept {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t got = 0;
+        while (got < n) {
+            const uint64_t cur = off + (uint64_t)got;
+            if (cur < off || cur > (uint64_t)INT64_MAX) return false;
+            const ssize_t r = ::pread(fd, p + got, n - got, static_cast<off_t>(cur));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
             }
+            if (r == 0) return false;
+            got += (size_t)r;
         }
-        std::fclose(fp);
+        return true;
+    }
+
+    static bool index_yak_buckets(
+        int fd, uint64_t file_size, size_t n_bkt,
+        std::vector<uint64_t>& offs, std::vector<uint32_t>& cnts
+    ) {
+        offs.resize(n_bkt);
+        cnts.resize(n_bkt);
+        uint64_t cur = 16ULL;
+        for (size_t b = 0; b < n_bkt; ++b) {
+            if (cur > file_size || file_size - cur < 8ULL) return false;
+            uint32_t hdr[2];
+            if (!pread_exact(fd, hdr, 8, cur)) return false;
+            cur += 8ULL;
+            const uint64_t bytes = (uint64_t)hdr[1] * 8ULL;
+            if (bytes > file_size - cur) return false;
+            offs[b] = cur;
+            cnts[b] = hdr[1];
+            cur += bytes;
+        }
+        return true;
+    }
+
+    static std::pair<int, int> bounds_from_hist(
+        const uint64_t* hist_mass, const uint64_t* hist_cnt, size_t hist_max,
+        uint64_t total_mass, uint64_t ge5_mass, int max_possible
+    ) noexcept {
         int min_cnt = (total_mass > 0 && ge5_mass * 2 >= total_mass) ? 2 : 1;
         auto mass_median_from = [&](int start_c) -> int {
             uint64_t smass = 0;
-            for (size_t c = (size_t)start_c; c < HIST_MAX; ++c) smass += hist_mass[c];
+            for (size_t c = (size_t)start_c; c < hist_max; ++c) smass += hist_mass[c];
             if (smass == 0) return start_c;
             uint64_t acc = 0;
-            for (size_t c = (size_t)start_c; c < HIST_MAX; ++c) {
+            for (size_t c = (size_t)start_c; c < hist_max; ++c) {
                 acc += hist_mass[c];
                 if (acc * 2 >= smass) return (int)c;
             }
@@ -696,12 +753,12 @@ public:
             const int c_base = (hist_cnt[1] > 0) ? 1 : 2;
             auto sm = [&](int c) -> double {
                 int lo = std::max(c_base, c - 1);
-                int hi = std::min<int>((int)HIST_MAX - 2, c + 1);
+                int hi = std::min<int>((int)hist_max - 2, c + 1);
                 return ((double)hist_cnt[lo] + 2.0 * (double)hist_cnt[c] + (double)hist_cnt[hi]) * 0.25;
             };
             int valley = 2;
             bool found_valley = false;
-            int max_scan = std::min<int>((int)HIST_MAX - 4, std::max(4, med_c));
+            int max_scan = std::min<int>((int)hist_max - 4, std::max(4, med_c));
             for (int c = c_base + 1; c <= max_scan; ++c) {
                 if (sm(c) <= sm(c - 1) && sm(c + 1) > sm(c) && sm(c + 2) > sm(c)) {
                     valley = c;
@@ -712,7 +769,7 @@ public:
             int search_start = found_valley ? (valley + 1) : std::max(3, med_c / 2);
             int best_mode = search_start;
             double best_h = -1.0;
-            for (int c = search_start; c < (int)HIST_MAX - 2; ++c) {
+            for (int c = search_start; c < (int)hist_max - 2; ++c) {
                 double v = sm(c);
                 if (v > best_h) { best_h = v; best_mode = c; }
             }
@@ -737,23 +794,75 @@ public:
         return {min_cnt, max_cnt};
     }
 
-    bool load_trio_yaks(const std::string& hap1_yak_path, const std::string& hap2_yak_path) {
-        FILE* f1 = std::fopen(hap1_yak_path.c_str(), "rb");
-        FILE* f2 = std::fopen(hap2_yak_path.c_str(), "rb");
-        if (!f1 || !f2) {
-            if (f1) std::fclose(f1);
-            if (f2) std::fclose(f2);
+    // Derive sequencing-error valley floor and high-copy repeat ceiling from the full
+    // multiplicity histogram of one YAK\2 file (distinct-count valley + occurrence-mass median).
+    static std::pair<int, int> calibrate_yak_bounds(const std::string& path, size_t n_bkt, int cbits) {
+        const uint64_t cmask = (1ULL << cbits) - 1ULL;
+        const int max_possible = (int)std::min<uint64_t>(cmask, 0x7FFFFFFFULL);
+        FILE* fp = std::fopen(path.c_str(), "rb");
+        if (!fp) return {1, max_possible};
+        if (std::fseek(fp, 16, SEEK_SET) != 0) { std::fclose(fp); return {1, max_possible}; }
+        constexpr size_t HIST_MAX = 4096;
+        std::vector<uint64_t> hist_mass(HIST_MAX, 0), hist_cnt(HIST_MAX, 0);
+        uint64_t total_mass = 0, ge5_mass = 0;
+        std::vector<uint64_t> buf;
+        for (size_t b = 0; b < n_bkt; ++b) {
+            uint32_t hdr[2];
+            if (std::fread(hdr, 4, 2, fp) != 2) { std::fclose(fp); return {1, max_possible}; }
+            buf.resize(hdr[1]);
+            if (hdr[1] > 0 && std::fread(buf.data(), 8, hdr[1], fp) != hdr[1]) { std::fclose(fp); return {1, max_possible}; }
+            for (uint64_t raw : buf) {
+                uint64_t c = raw & cmask;
+                if (c > 0) {
+                    total_mass += c;
+                    if (c >= 5) ge5_mass += c;
+                    size_t bi = (size_t)std::min<uint64_t>(c, HIST_MAX - 1);
+                    hist_mass[bi] += c;
+                    hist_cnt[bi] += 1;
+                }
+            }
+        }
+        std::fclose(fp);
+        return bounds_from_hist(hist_mass.data(), hist_cnt.data(), HIST_MAX, total_mass, ge5_mass, max_possible);
+    }
+
+    bool load_trio_yaks(const std::string& hap1_yak_path, const std::string& hap2_yak_path, int n_threads = 0) {
+        active = false;
+        const int fd1 = ::open(hap1_yak_path.c_str(), O_RDONLY);
+        const int fd2 = ::open(hap2_yak_path.c_str(), O_RDONLY);
+        auto close_fds = [&]() {
+            if (fd1 >= 0) ::close(fd1);
+            if (fd2 >= 0) ::close(fd2);
+        };
+        if (fd1 < 0 || fd2 < 0) {
+            close_fds();
             std::cerr << "[ERROR] Cannot open Trio yak files: " << hap1_yak_path << " / " << hap2_yak_path << "\n";
             return false;
         }
-        char m1[4], m2[4];
+        struct stat st1{}, st2{};
+        if (::fstat(fd1, &st1) != 0 || ::fstat(fd2, &st2) != 0 ||
+            !S_ISREG(st1.st_mode) || !S_ISREG(st2.st_mode) ||
+            st1.st_size < 16 || st2.st_size < 16) {
+            close_fds();
+            std::cerr << "[ERROR] Invalid or truncated YAK\\2 binary files\n";
+            return false;
+        }
+        const uint64_t sz1 = (uint64_t)st1.st_size;
+        const uint64_t sz2 = (uint64_t)st2.st_size;
+
+        uint8_t raw_hdr1[16], raw_hdr2[16];
         uint32_t h1[3], h2[3];
-        if (std::fread(m1, 1, 4, f1) != 4 || std::fread(m2, 1, 4, f2) != 4 ||
-            std::memcmp(m1, "YAK\2", 4) != 0 || std::memcmp(m2, "YAK\2", 4) != 0 ||
-            std::fread(h1, 4, 3, f1) != 3 || std::fread(h2, 4, 3, f2) != 3 ||
-            h1[0] != h2[0] || h1[1] != h2[1] || h1[2] != h2[2] ||
+        if (!pread_exact(fd1, raw_hdr1, 16, 0) || !pread_exact(fd2, raw_hdr2, 16, 0) ||
+            std::memcmp(raw_hdr1, "YAK\2", 4) != 0 || std::memcmp(raw_hdr2, "YAK\2", 4) != 0) {
+            close_fds();
+            std::cerr << "[ERROR] Invalid or mismatched YAK\\2 binary files\n";
+            return false;
+        }
+        std::memcpy(h1, raw_hdr1 + 4, 12);
+        std::memcpy(h2, raw_hdr2 + 4, 12);
+        if (h1[0] != h2[0] || h1[1] != h2[1] || h1[2] != h2[2] ||
             h1[0] < 1 || h1[0] > 31 || h1[1] > 20 || h1[2] < 1 || h1[2] > 32) {
-            std::fclose(f1); std::fclose(f2);
+            close_fds();
             std::cerr << "[ERROR] Invalid or mismatched YAK\\2 binary files\n";
             return false;
         }
@@ -761,29 +870,110 @@ public:
         const int pre = (int)h1[1];
         const int cbits = (int)h1[2];
         const uint64_t cmask = (1ULL << cbits) - 1ULL;
+        const int max_possible = (int)std::min<uint64_t>(cmask, 0x7FFFFFFFULL);
         k_mask = (1ULL << (2 * k)) - 1ULL;
         const size_t n_bkt = (size_t)1ULL << pre;
 
-        auto [min_cnt1, max_cnt1] = calibrate_yak_bounds(hap1_yak_path, n_bkt, cbits);
-        auto [min_cnt2, max_cnt2] = calibrate_yak_bounds(hap2_yak_path, n_bkt, cbits);
+        std::vector<uint64_t> off1, off2;
+        std::vector<uint32_t> cnt1, cnt2;
+        if (!index_yak_buckets(fd1, sz1, n_bkt, off1, cnt1) ||
+            !index_yak_buckets(fd2, sz2, n_bkt, off2, cnt2)) {
+            close_fds();
+            std::cerr << "[ERROR] Truncated or corrupt YAK\\2 bucket table\n";
+            return false;
+        }
 
-        fbuckets.assign(FAST_BKTS, {});
-        n_hap1_kmers = 0;
-        n_hap2_kmers = 0;
+        int workers = 1;
+#ifdef _OPENMP
+        workers = (n_threads > 0) ? n_threads : omp_get_max_threads();
+#else
+        (void)n_threads;
+#endif
+        workers = std::max(1, std::min(workers, kMaxYakLoadThreads));
+        if ((size_t)workers > n_bkt) workers = (int)n_bkt;
 
-        std::vector<uint64_t> v1, v2;
-        for (size_t b = 0; b < n_bkt; ++b) {
-            uint32_t hdr1[2], hdr2[2];
-            if (std::fread(hdr1, 4, 2, f1) != 2 || std::fread(hdr2, 4, 2, f2) != 2) {
-                std::fclose(f1); std::fclose(f2); return false;
+        // Pass 1: Parallel full-spectrum histogram accumulation via pread (identical to calibrate_yak_bounds).
+        constexpr size_t HIST_MAX = 4096;
+        std::vector<uint64_t> hm1(HIST_MAX, 0), hc1(HIST_MAX, 0), hm2(HIST_MAX, 0), hc2(HIST_MAX, 0);
+        uint64_t tm1 = 0, g51 = 0, tm2 = 0, g52 = 0;
+        std::atomic<bool> io_ok{true};
+
+        std::vector<std::vector<uint64_t>> th_hm1((size_t)workers, std::vector<uint64_t>(HIST_MAX, 0));
+        std::vector<std::vector<uint64_t>> th_hc1((size_t)workers, std::vector<uint64_t>(HIST_MAX, 0));
+        std::vector<std::vector<uint64_t>> th_hm2((size_t)workers, std::vector<uint64_t>(HIST_MAX, 0));
+        std::vector<std::vector<uint64_t>> th_hc2((size_t)workers, std::vector<uint64_t>(HIST_MAX, 0));
+        std::vector<uint64_t> th_tm1((size_t)workers, 0), th_g51((size_t)workers, 0);
+        std::vector<uint64_t> th_tm2((size_t)workers, 0), th_g52((size_t)workers, 0);
+
+        #pragma omp parallel num_threads(workers) if (workers > 1)
+        {
+            const int tid = omp_get_thread_num();
+            std::vector<uint64_t> buf;
+            auto accum = [&](int fd, uint64_t off, uint32_t cnt,
+                             uint64_t* hm, uint64_t* hc, uint64_t& tm, uint64_t& g5) {
+                if (cnt == 0) return;
+                buf.resize(cnt);
+                if (!pread_exact(fd, buf.data(), (size_t)cnt * 8ULL, off)) {
+                    io_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                for (uint64_t raw : buf) {
+                    const uint64_t c = raw & cmask;
+                    if (c > 0) {
+                        tm += c;
+                        if (c >= 5) g5 += c;
+                        const size_t bi = (size_t)std::min<uint64_t>(c, HIST_MAX - 1);
+                        hm[bi] += c;
+                        hc[bi] += 1;
+                    }
+                }
+            };
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t b = 0; b < n_bkt; ++b) {
+                if (!io_ok.load(std::memory_order_relaxed)) continue;
+                accum(fd1, off1[b], cnt1[b], th_hm1[(size_t)tid].data(), th_hc1[(size_t)tid].data(),
+                      th_tm1[(size_t)tid], th_g51[(size_t)tid]);
+                if (!io_ok.load(std::memory_order_relaxed)) continue;
+                accum(fd2, off2[b], cnt2[b], th_hm2[(size_t)tid].data(), th_hc2[(size_t)tid].data(),
+                      th_tm2[(size_t)tid], th_g52[(size_t)tid]);
             }
-            v1.resize(hdr1[1]);
-            v2.resize(hdr2[1]);
-            if (hdr1[1] > 0 && std::fread(v1.data(), 8, hdr1[1], f1) != hdr1[1]) { std::fclose(f1); std::fclose(f2); return false; }
-            if (hdr2[1] > 0 && std::fread(v2.data(), 8, hdr2[1], f2) != hdr2[1]) { std::fclose(f1); std::fclose(f2); return false; }
+        }
+        if (!io_ok.load(std::memory_order_relaxed)) {
+            close_fds();
+            return false;
+        }
+        for (int t = 0; t < workers; ++t) {
+            tm1 += th_tm1[(size_t)t]; g51 += th_g51[(size_t)t];
+            tm2 += th_tm2[(size_t)t]; g52 += th_g52[(size_t)t];
+            for (size_t c = 0; c < HIST_MAX; ++c) {
+                hm1[c] += th_hm1[(size_t)t][c]; hc1[c] += th_hc1[(size_t)t][c];
+                hm2[c] += th_hm2[(size_t)t][c]; hc2[c] += th_hc2[(size_t)t][c];
+            }
+        }
+        const auto bounds1 = bounds_from_hist(hm1.data(), hc1.data(), HIST_MAX, tm1, g51, max_possible);
+        const int min_cnt1 = bounds1.first, max_cnt1 = bounds1.second;
+        const auto bounds2 = bounds_from_hist(hm2.data(), hc2.data(), HIST_MAX, tm2, g52, max_possible);
+        const int min_cnt2 = bounds2.first, max_cnt2 = bounds2.second;
 
-            // Sort raw (key_hi << cbits | count) BEFORE thresholding so any k-mer with c >= 1
-            // in the other parent is excluded (prevents low-count dropout false hap-mers).
+        // A source bucket b and its destination fb share their low bits.
+        // Group by the shorter prefix: every destination belongs to exactly
+        // one group for either relation between pre and FAST_BITS. Workers
+        // reuse private staging and allocate each sorted result just once.
+        const size_t groups = std::min(n_bkt, FAST_BKTS);
+        fbuckets.assign(FAST_BKTS, {});
+        uint64_t n_h1 = 0, n_h2 = 0;
+
+        auto process_bucket = [&](size_t b, std::vector<uint64_t>& v1, std::vector<uint64_t>& v2,
+                                  std::vector<std::vector<uint64_t>>& rows,
+                                  uint64_t& loc_h1, uint64_t& loc_h2) {
+            v1.resize(cnt1[b]);
+            v2.resize(cnt2[b]);
+            if (cnt1[b] > 0 && !pread_exact(fd1, v1.data(), (size_t)cnt1[b] * 8ULL, off1[b])) {
+                io_ok.store(false, std::memory_order_relaxed); return;
+            }
+            if (cnt2[b] > 0 && !pread_exact(fd2, v2.data(), (size_t)cnt2[b] * 8ULL, off2[b])) {
+                io_ok.store(false, std::memory_order_relaxed); return;
+            }
             auto sort_nonzero = [&](std::vector<uint64_t>& v) {
                 size_t w = 0;
                 for (uint64_t raw : v) {
@@ -796,48 +986,70 @@ public:
             sort_nonzero(v2);
 
             auto push_entry = [&](uint64_t h_hi, uint64_t hap_bit) {
-                uint64_t x = (h_hi << pre) | (uint64_t)b;
-                size_t fb = (size_t)(x & FAST_MASK);
-                fbuckets[fb].push_back(((x >> FAST_BITS) << 1) | hap_bit);
+                const uint64_t x = (h_hi << pre) | (uint64_t)b;
+                const size_t fb = (size_t)(x & FAST_MASK);
+                rows[fb / groups].push_back(((x >> FAST_BITS) << 1) | hap_bit);
             };
             size_t i = 0, j = 0;
             while (i < v1.size() && j < v2.size()) {
-                uint64_t k1 = v1[i] >> cbits;
-                uint64_t k2 = v2[j] >> cbits;
+                const uint64_t k1 = v1[i] >> cbits;
+                const uint64_t k2 = v2[j] >> cbits;
                 if (k1 < k2) {
-                    int c1 = (int)(v1[i] & cmask);
-                    if (c1 >= min_cnt1 && c1 <= max_cnt1) { push_entry(k1, 0ULL); n_hap1_kmers++; }
+                    const int c1 = (int)(v1[i] & cmask);
+                    if (c1 >= min_cnt1 && c1 <= max_cnt1) { push_entry(k1, 0ULL); ++loc_h1; }
                     ++i;
                 } else if (k2 < k1) {
-                    int c2 = (int)(v2[j] & cmask);
-                    if (c2 >= min_cnt2 && c2 <= max_cnt2) { push_entry(k2, 1ULL); n_hap2_kmers++; }
+                    const int c2 = (int)(v2[j] & cmask);
+                    if (c2 >= min_cnt2 && c2 <= max_cnt2) { push_entry(k2, 1ULL); ++loc_h2; }
                     ++j;
                 } else {
                     ++i; ++j; // present in both parents (even c=1) -> not a unique hap-mer
                 }
             }
             while (i < v1.size()) {
-                int c1 = (int)(v1[i] & cmask);
-                if (c1 >= min_cnt1 && c1 <= max_cnt1) { push_entry(v1[i] >> cbits, 0ULL); n_hap1_kmers++; }
+                const int c1 = (int)(v1[i] & cmask);
+                if (c1 >= min_cnt1 && c1 <= max_cnt1) { push_entry(v1[i] >> cbits, 0ULL); ++loc_h1; }
                 ++i;
             }
             while (j < v2.size()) {
-                int c2 = (int)(v2[j] & cmask);
-                if (c2 >= min_cnt2 && c2 <= max_cnt2) { push_entry(v2[j] >> cbits, 1ULL); n_hap2_kmers++; }
+                const int c2 = (int)(v2[j] & cmask);
+                if (c2 >= min_cnt2 && c2 <= max_cnt2) { push_entry(v2[j] >> cbits, 1ULL); ++loc_h2; }
                 ++j;
             }
-        }
-        std::fclose(f1);
-        std::fclose(f2);
+        };
 
-        #pragma omp parallel for schedule(dynamic, 256)
-        for (size_t fb = 0; fb < FAST_BKTS; ++fb) {
-            std::sort(fbuckets[fb].begin(), fbuckets[fb].end());
-            fbuckets[fb].shrink_to_fit();
+        #pragma omp parallel num_threads(workers) reduction(+:n_h1, n_h2) if (workers > 1)
+        {
+            std::vector<uint64_t> v1, v2;
+            std::vector<std::vector<uint64_t>> rows(FAST_BKTS / groups);
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t g = 0; g < groups; ++g) {
+                if (!io_ok.load(std::memory_order_relaxed)) continue;
+                for (auto& v : rows) v.clear();
+                for (size_t b = g; b < n_bkt; b += groups) {
+                    // Sort all nonzero entries before thresholding; even a
+                    // single count in the other parent excludes that marker.
+                    process_bucket(b, v1, v2, rows, n_h1, n_h2);
+                    if (!io_ok.load(std::memory_order_relaxed)) break;
+                }
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    auto& v = rows[i];
+                    std::sort(v.begin(), v.end());
+                    fbuckets[g + i * groups].assign(v.begin(), v.end());
+                }
+            }
         }
+        close_fds();
+        if (!io_ok.load(std::memory_order_relaxed)) {
+            fbuckets.clear();
+            return false;
+        }
+        n_hap1_kmers = n_h1;
+        n_hap2_kmers = n_h2;
         active = true;
         std::cerr << "[CARINA-TRIO] Loaded parental hap-mers (k=" << k
                   << " cnt=" << min_cnt1 << ".." << max_cnt1 << "/" << min_cnt2 << ".." << max_cnt2
+                  << " threads=" << workers
                   << "): hap1=" << n_hap1_kmers << " hap2=" << n_hap2_kmers << " (~"
                   << ((n_hap1_kmers + n_hap2_kmers) * 8 / (1024 * 1024)) << " MB)\n";
         return true;
@@ -898,7 +1110,7 @@ public:
     // omits k-mers spanning a homopolymer run of length >= max_hp (default 11, matching the polishing
     // long-run boundary) so 1-bp shifts in long homopolymers collapsed by RLE-space EC do not produce
     // spurious one-sided parental hard-rejections during overlap discovery.
-    struct DualCounts { int a1 = 0, a2 = 0, r1 = 0, r2 = 0; };
+    struct DualCounts { int a1 = 0, a2 = 0, r1 = 0, r2 = 0, rc1 = 0, rc2 = 0; };
     DualCounts count_seq_dual(const std::string& seq, int max_hp = 11, int step = 4) const {
         if (!active || (int)seq.size() < k) return {};
         const int shift = (k - 1) * 2;
@@ -906,7 +1118,8 @@ public:
         uint64_t xf = 0, xr = 0;
         int l = 0, prev_c = -1, cur_run = 0;
         size_t last_hp_end = SIZE_MAX;
-        int a1 = 0, a2 = 0, r1 = 0, r2 = 0;
+        int a1 = 0, a2 = 0, r1 = 0, r2 = 0, rc1 = 0, rc2 = 0;
+        size_t last_r1_pos = SIZE_MAX, last_r2_pos = SIZE_MAX;
         const size_t n = seq.size();
         const char* s = seq.data();
         for (size_t i = 0; i < n; ++i) {
@@ -933,7 +1146,15 @@ public:
                         bool is_h2 = ((*it) & 1ULL) != 0;
                         if (is_h2) ++a2; else ++a1;
                         if (!(max_hp > 0 && last_hp_end != SIZE_MAX && i - (size_t)(k - 1) <= last_hp_end - (size_t)(max_hp - 1))) {
-                            if (is_h2) ++r2; else ++r1;
+                            if (is_h2) {
+                                ++r2;
+                                if (last_r2_pos == SIZE_MAX || i - last_r2_pos >= (size_t)k) ++rc2;
+                                last_r2_pos = i;
+                            } else {
+                                ++r1;
+                                if (last_r1_pos == SIZE_MAX || i - last_r1_pos >= (size_t)k) ++rc1;
+                                last_r1_pos = i;
+                            }
                         }
                     }
                 }
@@ -941,7 +1162,7 @@ public:
                 l = 0; xf = 0; xr = 0; prev_c = -1; cur_run = 0; last_hp_end = SIZE_MAX;
             }
         }
-        return {a1, a2, r1, r2};
+        return {a1, a2, r1, r2, rc1, rc2};
     }
     std::pair<uint8_t, uint8_t> classify_seq_dual(const std::string& seq, int max_hp = 11, int step = 4) const {
         DualCounts dc = count_seq_dual(seq, max_hp, step);

@@ -92,7 +92,7 @@ static inline BaseSplice find_exact_base_splice(const std::string& a, const std:
         const int outer_hi = std::min(la, approx_bp);
         const int inner_lo = std::clamp(K + margin, outer_lo, outer_hi);
         const int inner_hi = std::clamp(approx_bp - std::min(500, std::max(0, (approx_bp - K) / 3)), inner_lo, outer_hi);
-        const int mid = (inner_lo + inner_hi) / 2;
+        const int mid = inner_lo;
         const int step = std::max(60, approx_bp / 32);
 
         bool have_rep = false;
@@ -257,9 +257,9 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
             #pragma omp for schedule(dynamic, 64)
             for (int32_t i = 0; i < M; ++i) {
                 store.decode_seq(local2global[i], rseq);
-                auto dc = trio.count_seq_dual(rseq, 11, 4);
-                nc_trio1[i] = dc.r1;
-                nc_trio2[i] = dc.r2;
+                auto [c1, c2] = trio.count_seq(rseq, 4);
+                nc_trio1[i] = c1;
+                nc_trio2[i] = c2;
             }
         }
     }
@@ -457,9 +457,6 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
         float mean_mocc = 0.0f;
         float phased_frac = 0.0f;
         int32_t est_bp = 0;
-        int64_t sum_read_bp = 0;                // sum of constituent read lengths (tiling factor = sum_read_bp / est_bp)
-        int32_t est_rle = 0;
-        uint32_t ver = 1;
         int32_t read_trio1 = 0, read_trio2 = 0; // read-level Trio votes (available immediately!)
         int32_t pre_trio1 = 0, pre_trio2 = 0;   // post-EC non-contained read Trio hap-mer sums
         int32_t trio_c1 = 0, trio_c2 = 0;       // exact sequence-level Trio hap-mer counts
@@ -490,12 +487,9 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
         int ph = 0, rt1 = 0, rt2 = 0;
         int64_t pt1 = 0, pt2 = 0;
         int64_t est = (int64_t)store.meta[local2global[U.onodes[0] >> 1]].len;
-        int64_t srbp = 0;
-        int64_t est_r = (int64_t)store.meta[local2global[U.onodes[0] >> 1]].rle_len;
         for (size_t i = 0; i < U.onodes.size(); ++i) {
             int32_t lid = U.onodes[i] >> 1;
             uint32_t gid = local2global[lid];
-            srbp += (int64_t)store.meta[gid].len;
             dsum += ovl_res.hap_depth[gid];
             tsum += ovl_res.tot_depth[gid];
             csum += has_compat ? ovl_res.compat_depth[gid] : ovl_res.hap_depth[gid];
@@ -510,7 +504,6 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
             if (i > 0) {
                 int add_bp = (int)store.meta[gid].len - (int)(U.ovls[i - 1] * 1.33);
                 est += std::max(1, add_bp);
-                est_r += std::max(1, (int)store.meta[gid].rle_len - U.ovls[i - 1]);
             }
         }
         const double inv_n = 1.0 / (double)U.onodes.size();
@@ -520,8 +513,6 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
         U.mean_mocc = (float)(msum * inv_n);
         U.phased_frac = (float)ph * (float)inv_n;
         U.est_bp = (int32_t)std::min<int64_t>(est, 2000000000LL);
-        U.sum_read_bp = srbp;
-        U.est_rle = (int32_t)std::min<int64_t>(est_r, 2000000000LL);
         U.read_trio1 = rt1;
         U.read_trio2 = rt2;
         U.pre_trio1 = (int32_t)std::min<int64_t>(pt1, 1000000000LL);
@@ -649,58 +640,21 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
         }
         return {std::max(0, i1), std::max(0, i2)};
     };
-    // Expected strided (step=4) k-mer hits produced by a single isolated variant site.
-    const double trio_site_kmers = std::max(4.0, (double)trio.k / 4.0);
-    // Coverage-deduplicated unitig hap-mer counts (divides redundant per-read sums by read tiling depth)
-    // so a single isolated parent-dropout site covered by many overlapping 2n reads is not inflated
-    // into a multi-site phased-1n call.
-    auto dedup_trio_counts = [&](int32_t uid) -> std::pair<double, double> {
-        const auto& U = unitigs[uid];
-        double tiling = std::max(1.0, (double)U.sum_read_bp / (double)std::max(1, U.est_bp));
-        return {(double)U.pre_trio1 / tiling, (double)U.pre_trio2 / tiling};
+    auto is_likely_2n = [&](int32_t uid) -> bool {
+        if (is_high_repeat(uid)) return false;
+        if ((double)unitigs[uid].mean_compat < 1.32 * local_1n(uid)) return false;
+        if (trio.active) {
+            auto [i1, i2] = interior_trio_reads(uid);
+            int imaj = std::max(i1, i2), imin = std::min(i1, i2);
+            if (imaj >= 3 && imaj >= 4 * imin + 1) return false;
+        }
+        return true;
     };
     auto has_phased_interior = [&](int32_t uid) -> bool {
         if (!trio.active) return false;
         auto [i1, i2] = interior_trio_reads(uid);
         int imaj = std::max(i1, i2), imin = std::min(i1, i2);
-        if (!(imaj >= 2 && imaj >= 3 * imin + 1)) return false;
-        // At 2n-like compatible depth, require >= 2 estimated distinct variant sites (de-duplicated)
-        // or a single read exceeding one isolated variant site so one noisy/dropout site inside a
-        // collapsed homozygous block does not mask it as a phased 1n segment.
-        if ((double)unitigs[uid].mean_compat >= 1.32 * local_1n(uid)) {
-            auto [u1, u2] = dedup_trio_counts(uid);
-            double umaj = std::max(u1, u2), umin = std::min(u1, u2);
-            bool multi_site = (umaj >= 2.0 * trio_site_kmers && umaj >= 4.0 * umin + 1.0);
-            if (!multi_site) {
-                const auto& U = unitigs[uid];
-                const size_t n = U.onodes.size();
-                const size_t lo = (n >= 3) ? 1 : 0, hi = (n >= 3) ? (n - 1) : n;
-                const uint8_t want_h = (i1 > i2) ? 1u : 2u;
-                for (size_t k = lo; k < hi; ++k) {
-                    int32_t lid = U.onodes[k] >> 1;
-                    if (store.meta[local2global[lid]].trio_hap != want_h) continue;
-                    int rmaj = (want_h == 1u) ? nc_trio1[lid] : nc_trio2[lid];
-                    int rmin = (want_h == 1u) ? nc_trio2[lid] : nc_trio1[lid];
-                    if ((double)rmaj >= 2.0 * trio_site_kmers && rmaj >= 4 * rmin + 1) { multi_site = true; break; }
-                }
-            }
-            if (!multi_site) return false;
-        }
-        return true;
-    };
-    auto is_likely_2n = [&](int32_t uid) -> bool {
-        if (is_high_repeat(uid)) return false;
-        double l1n = local_1n(uid);
-        if ((double)unitigs[uid].mean_compat < 1.32 * l1n) return false;
-        if (trio.active) {
-            if (has_phased_interior(uid)) return false;
-        }
-        return true;
-    };
-    auto is_trio_mixed = [&](int32_t uid) -> bool {
-        if (!trio.active) return false;
-        auto [u1, u2] = dedup_trio_counts(uid);
-        return (u1 + u2 >= 4.0 * trio_site_kmers && std::min(u1, u2) >= 1.5 * trio_site_kmers);
+        return (imaj >= 2 && imaj >= 3 * imin + 1);
     };
 
     // Build unitig-level bidirected adjacency graph u_adj (2*Nu oriented unitigs)
@@ -745,8 +699,6 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
         };
         rm(u_adj[a], b);
         rm(u_adj[b ^ 1], a ^ 1);
-        unitigs[a >> 1].ver++;
-        unitigs[b >> 1].ver++;
     };
 
     auto kill_unitig = [&](int32_t uid) {
@@ -821,9 +773,6 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
                     unitigs[uid].mean_mocc = (float)((unitigs[uid].mean_mocc * w1 + unitigs[nuid].mean_mocc * w2) / wsum);
                     unitigs[uid].phased_frac = (float)((unitigs[uid].phased_frac * w1 + unitigs[nuid].phased_frac * w2) / wsum);
                     unitigs[uid].est_bp = (int32_t)std::min<int64_t>((int64_t)unitigs[uid].est_bp + std::max(1, unitigs[nuid].est_bp - (int)(ovl * 1.33)), 2000000000LL);
-                    unitigs[uid].sum_read_bp += unitigs[nuid].sum_read_bp;
-                    unitigs[uid].est_rle = (int32_t)std::min<int64_t>((int64_t)unitigs[uid].est_rle + std::max(1, unitigs[nuid].est_rle - ovl), 2000000000LL);
-                    unitigs[uid].ver++;
                     unitigs[uid].read_trio1 += unitigs[nuid].read_trio1;
                     unitigs[uid].read_trio2 += unitigs[nuid].read_trio2;
                     unitigs[uid].pre_trio1 = (int32_t)std::min<int64_t>((int64_t)unitigs[uid].pre_trio1 + unitigs[nuid].pre_trio1, 1000000000LL);
@@ -930,7 +879,7 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
         auto [i1, i2] = interior_trio_reads(uid);
         int imaj = (pol > 0) ? i1 : i2;
         int imin = (pol > 0) ? i2 : i1;
-        bool strong_int = (imaj >= 3 && imaj >= 4 * imin + 1) || (has_phased_interior(uid) && imaj > imin);
+        bool strong_int = (imaj >= 3 && imaj >= 4 * imin + 1);
         if ((double)unitigs[uid].mean_compat >= (strong_int ? 1.65 : 1.25) * l1n) return false;
         int cmaj = (pol > 0) ? unitigs[uid].pre_trio1 : unitigs[uid].pre_trio2;
         int cmin = (pol > 0) ? unitigs[uid].pre_trio2 : unitigs[uid].pre_trio1;
@@ -945,110 +894,13 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
     bool bp_dirty = false;
     uint64_t n_sg_xcut = 0;
 
-    // Helpers for exact-RLE local simplification and canonical arm comparison.
-    // Raw post-EC hap-mer polarity (stride 4; 1 unique 31-mer site yields ~7-8 hits) without
-    // the 2n depth-masking used by trio_polarity, for protecting phased 1.3-2x arms and edges.
-    auto raw_trio_pol = [&](int32_t u) -> int {
-        if (!trio.active) return 0;
-        int c1 = unitigs[u].pre_trio1, c2 = unitigs[u].pre_trio2;
-        if (c1 >= 4 && c1 >= 4 * c2 + 3) return +1;
-        if (c2 >= 4 && c2 >= 4 * c1 + 3) return -1;
-        return 0;
-    };
-
-    auto decode_nd = [&](int32_t nd) -> std::string {
-        std::string s;
-        uint32_t gid = local2global[nd >> 1];
-        if (nd & 1) store.decode_seq_rc(gid, s);
-        else store.decode_seq(gid, s);
-        return s;
-    };
-
-    auto spell_ou_tmp = [&](int32_t ou) -> std::string {
-        const auto& U = unitigs[ou >> 1];
-        if (U.onodes.empty()) return {};
-        std::string s;
-        s.reserve((size_t)std::max(0, U.est_bp) + 256);
-        if ((ou & 1) == 0) {
-            for (size_t k = 0; k < U.onodes.size(); ++k) {
-                std::string rs = decode_nd(U.onodes[k]);
-                if (k == 0) s = std::move(rs);
-                else stitch_base_pair(s, rs, U.ovls[k - 1]);
-            }
-        } else {
-            for (int k = (int)U.onodes.size() - 1; k >= 0; --k) {
-                std::string rs = decode_nd(U.onodes[k] ^ 1);
-                if (k == (int)U.onodes.size() - 1) s = std::move(rs);
-                else stitch_base_pair(s, rs, U.ovls[k]);
-            }
-        }
-        return s;
-    };
-
-    auto spell_path_rle = [&](int32_t src_ou, int32_t arm_ou, int32_t ov_sa, int32_t dst_ou, int32_t ov_ad) -> std::string {
-        const auto& Us = unitigs[src_ou >> 1];
-        const auto& Ud = unitigs[dst_ou >> 1];
-        int32_t src_nd = ((src_ou & 1) == 0) ? Us.onodes.back() : (Us.onodes.front() ^ 1);
-        int32_t dst_nd = ((dst_ou & 1) == 0) ? Ud.onodes.front() : (Ud.onodes.back() ^ 1);
-        std::string s = decode_nd(src_nd);
-        stitch_base_pair(s, spell_ou_tmp(arm_ou), ov_sa);
-        stitch_base_pair(s, decode_nd(dst_nd), ov_ad);
-        return carina::rle_encode(s).bases;
-    };
-
-    // Strict canonical weak-order: returns true if unitig ua should be dropped in favor of ub.
-    auto arm_weaker = [&](int32_t ua, int32_t ub) -> bool {
-        if (ua == ub) return false;
-        const auto& A = unitigs[ua];
-        const auto& B = unitigs[ub];
-        if (A.onodes.size() != B.onodes.size()) return A.onodes.size() < B.onodes.size();
-        if (A.est_bp != B.est_bp) return A.est_bp < B.est_bp;
-        const int64_t ca = std::llround((double)A.mean_compat * 1e4);
-        const int64_t cb = std::llround((double)B.mean_compat * 1e4);
-        if (ca != cb) return ca < cb;
-        return carina::canonicalize_contig(spell_ou_tmp(2 * ua), false) >
-               carina::canonicalize_contig(spell_ou_tmp(2 * ub), false);
-    };
-
-    std::vector<uint64_t> seen_sig_5b0((size_t)(2 * Nu), 0);
-    std::vector<uint64_t> seen_sig_5b1((size_t)(2 * Nu), 0);
-    std::vector<uint64_t> seen_sig_5b2((size_t)(2 * Nu), 0);
-    auto nb_sig = [&](int32_t ou) -> uint64_t {
-        uint64_t p0 = (uint64_t)(trio_polarity(ou >> 1) + 2);
-        uint64_t h = carina::splitmix64((uint64_t)unitigs[ou >> 1].ver ^ ((uint64_t)ou << 32) ^ (p0 << 56));
-        for (const auto& e : u_adj[ou]) {
-            uint64_t pe = (uint64_t)(trio_polarity(e.to >> 1) + 2);
-            uint64_t eh = carina::splitmix64((uint64_t)e.to * 0x9e3779b97f4a7c15ULL ^
-                                             (uint64_t)unitigs[e.to >> 1].ver ^
-                                             ((uint64_t)e.ovl_rle << 20) ^ (pe << 52));
-            for (const auto& e2 : u_adj[e.to]) {
-                uint64_t p2 = (uint64_t)(trio_polarity(e2.to >> 1) + 2);
-                eh ^= carina::splitmix64((uint64_t)e2.to ^ ((uint64_t)unitigs[e2.to >> 1].ver << 16) ^ (p2 << 48));
-            }
-            for (const auto& e2 : u_adj[e.to ^ 1]) {
-                uint64_t p2 = (uint64_t)(trio_polarity(e2.to >> 1) + 2);
-                eh ^= carina::splitmix64(((uint64_t)e2.to << 1) ^ 0xbf58476d1ce4e5b9ULL ^
-                                         ((uint64_t)unitigs[e2.to >> 1].ver << 16) ^ (p2 << 48));
-            }
-            h ^= eh;
-        }
-        return h ? h : 1ULL;
-    };
-
     // Step 5: Iterative String-Graph Simplification:
     //   5.0 Trio cross-parental edge pruning between 1n unitigs (avoids severing bridges above the 2n depth threshold)
-    //   5a. Dead-end tip clipping (overlap-adjusted net extension)
-    //   5b0/5b1. Exact-RLE parallel-arm deduplication and non-disconnecting local containment elimination
-    //   5b. Bounded-size superbubble, k-arm diploid thinning, & error/same-haplotype bubble popping
-    //   5.1/5b2/5b3. Dominated-chord pruning, Y-parallel edge pruning, and exact K_{2,2} resolution
+    //   5a. Dead-end tip clipping
+    //   5b. Bounded-size superbubble & error/same-haplotype bubble popping
     //   5c. Trio-evidenced 2-in -> H -> 2-out homozygous bridge unzipping
     //   5d. Terminal diploid fork duplication
     for (int round = 0; round < 200; ++round) {
-        if (seen_sig_5b0.size() < (size_t)(2 * Nu)) {
-            seen_sig_5b0.resize((size_t)(2 * Nu), 0);
-            seen_sig_5b1.resize((size_t)(2 * Nu), 0);
-            seen_sig_5b2.resize((size_t)(2 * Nu), 0);
-        }
         int changes = 0;
         if (trio.active && bp_dirty) {
             run_unitig_ising_bp(false);
@@ -1057,277 +909,54 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
 
         // 5.0 (Trio mode): Prune impossible direct cross-parental edges (PAT <-> MAT)
         //     strictly between 1n unitigs with strong opposite Trio or Ising-BP polarity.
-        //     When an endpoint absorbed a long 0/0 2n homozygous suffix (e.g. a Y-fork after an
-        //     opposite-haplotype dead-end break) and cutting would strand the opposite-phase
-        //     neighbor, duplicate the shared 0/0 2n suffix onto that neighbor instead of dropping it.
         if (trio.active) {
-            const bool has_compat = (ovl_res.compat_depth.size() == N);
-            const bool has_mocc = (ovl_res.med_kmer_occ.size() == N);
-            auto trailing_2n_suffix_len = [&](int32_t x_ou) -> int {
-                const auto& U = unitigs[x_ou >> 1];
-                if (U.duplicated || U.onodes.size() < 4) return 0;
-                const bool rev = (x_ou & 1) != 0;
-                const size_t n = U.onodes.size();
-                int zr = 0;
-                double csum = 0.0, msum = 0.0;
-                int64_t s_bp = 0;
-                for (size_t k = 0; k < n; ++k) {
-                    int32_t nd = rev ? U.onodes[k] : U.onodes[n - 1 - k];
-                    int32_t lid = nd >> 1;
-                    uint32_t gid = local2global[lid];
-                    if (store.meta[gid].trio_hap != 0 || nc_trio1[lid] != 0 || nc_trio2[lid] != 0) break;
-                    csum += has_compat ? ovl_res.compat_depth[gid] : ovl_res.hap_depth[gid];
-                    if (has_mocc) msum += ovl_res.med_kmer_occ[gid];
-                    if (k == 0) s_bp = (int64_t)store.meta[gid].len;
-                    else {
-                        int32_t ov = rev ? U.ovls[k - 1] : U.ovls[n - 1 - k];
-                        s_bp += std::max(1, (int)store.meta[gid].len - (int)(ov * 1.33));
-                    }
-                    ++zr;
-                }
-                if (zr < 2 || (int)n - zr < 2 || s_bp < med_read_bp) return 0;
-                double mc = csum / (double)zr;
-                double mm = msum / (double)zr;
-                if (idx_mocc >= 6.0 && mm > 1.65 * idx_mocc) return 0;
-                if (mc > 3.2 * est_1n_compat) return 0;
-                double sl1n = (idx_mocc >= 6.0 && mm >= 2.0)
-                    ? std::max(3.0, est_1n_compat * std::clamp(mm / idx_mocc, 0.5, 1.5))
-                    : est_1n_compat;
-                return (mc >= 1.32 * sl1n) ? zr : 0;
-            };
-            auto copy_suffix_to = [&](int32_t src_ou, int zr, int32_t dst_ou, int32_t ovl_rle) {
-                const auto& U = unitigs[src_ou >> 1];
-                const bool rev = (src_ou & 1) != 0;
-                const size_t n = U.onodes.size();
-                Unitig S;
-                S.id = (int32_t)unitigs.size();
-                S.onodes.reserve((size_t)zr);
-                if (zr > 1) S.ovls.reserve((size_t)(zr - 1));
-                for (int k = 0; k < zr; ++k) {
-                    int32_t nd = rev ? (U.onodes[(size_t)(zr - 1 - k)] ^ 1) : U.onodes[n - (size_t)zr + (size_t)k];
-                    S.onodes.push_back(nd);
-                }
-                for (int k = 0; k + 1 < zr; ++k) {
-                    int32_t ov = rev ? U.ovls[(size_t)(zr - 2 - k)] : U.ovls[n - (size_t)zr + (size_t)k];
-                    S.ovls.push_back(ov);
-                }
-                double dsum = 0.0, tsum = 0.0, csum = 0.0, msum = 0.0;
-                int64_t est = (int64_t)store.meta[local2global[S.onodes[0] >> 1]].len;
-                int64_t est_r = (int64_t)store.meta[local2global[S.onodes[0] >> 1]].rle_len;
-                int64_t srbp = 0;
-                for (size_t i = 0; i < S.onodes.size(); ++i) {
-                    uint32_t gid = local2global[S.onodes[i] >> 1];
-                    srbp += (int64_t)store.meta[gid].len;
-                    dsum += ovl_res.hap_depth[gid];
-                    tsum += ovl_res.tot_depth[gid];
-                    csum += has_compat ? ovl_res.compat_depth[gid] : ovl_res.hap_depth[gid];
-                    if (has_mocc) msum += ovl_res.med_kmer_occ[gid];
-                    if (i > 0) {
-                        est += std::max(1, (int)store.meta[gid].len - (int)(S.ovls[i - 1] * 1.33));
-                        est_r += std::max(1, (int)store.meta[gid].rle_len - S.ovls[i - 1]);
-                    }
-                }
-                const double inv_n = 1.0 / (double)S.onodes.size();
-                S.mean_depth = (float)(0.5 * dsum * inv_n);
-                S.mean_tot_depth = (float)(tsum * inv_n);
-                S.mean_compat = (float)(0.5 * csum * inv_n);
-                S.mean_mocc = (float)(msum * inv_n);
-                S.est_bp = (int32_t)std::min<int64_t>(est, 2000000000LL);
-                S.sum_read_bp = srbp;
-                S.est_rle = (int32_t)std::min<int64_t>(est_r, 2000000000LL);
-                S.ver = 1;
-                S.duplicated = true;
-                int32_t suid = S.id;
-                unitigs.push_back(std::move(S));
-                u_adj.resize(unitigs.size() * 2);
-                Nu = (int32_t)unitigs.size();
-                if (seen_sig_5b0.size() < (size_t)(2 * Nu)) seen_sig_5b0.resize((size_t)(2 * Nu), 0);
-                if (seen_sig_5b1.size() < (size_t)(2 * Nu)) seen_sig_5b1.resize((size_t)(2 * Nu), 0);
-                if (seen_sig_5b2.size() < (size_t)(2 * Nu)) seen_sig_5b2.resize((size_t)(2 * Nu), 0);
-                u_adj[2 * suid].push_back({dst_ou, ovl_rle});
-                u_adj[dst_ou ^ 1].push_back({2 * suid + 1, ovl_rle});
-                unitigs[dst_ou >> 1].ver++;
-            };
-
-            struct XCut { int32_t ou, vo, ovl; };
-            std::vector<XCut> xcuts;
+            int xcut = 0;
             for (int32_t ou = 0; ou < 2 * Nu; ++ou) {
                 int32_t u = ou >> 1;
                 if (!unitigs[u].alive) continue;
                 int pu = trio_polarity(u);
                 if (!is_strict_1n_phased(u, pu)) continue;
-                for (const auto& e : u_adj[ou]) {
-                    int32_t vo = e.to;
-                    if (ou > (vo ^ 1)) continue;
-                    int32_t v = vo >> 1;
+                auto outs = u_adj[ou];
+                for (const auto& e : outs) {
+                    int32_t v = e.to >> 1;
                     if (!unitigs[v].alive) continue;
                     int pv = trio_polarity(v);
                     if (pv != 0 && pu * pv < 0 && is_strict_1n_phased(v, pv)) {
-                        xcuts.push_back({ou, vo, e.ovl_rle});
+                        remove_u_edge(ou, e.to);
+                        xcut++;
                     }
                 }
             }
-            struct TailCopy { int32_t src_ou, zr, dst_ou, ovl; };
-            std::vector<TailCopy> tail_copies;
-            std::vector<uint8_t> init_deg1((size_t)(2 * Nu), 0);
-            for (int32_t x = 0; x < 2 * Nu; ++x) if (u_adj[x].size() == 1) init_deg1[(size_t)x] = 1;
-            std::vector<uint8_t> copied_src((size_t)(2 * Nu), 0), copied_dst((size_t)(2 * Nu), 0);
-            for (const auto& xc : xcuts) {
-                int zr_l = (init_deg1[(size_t)(xc.vo ^ 1)] && !copied_src[(size_t)xc.ou] && !copied_dst[(size_t)(xc.vo ^ 1)])
-                           ? trailing_2n_suffix_len(xc.ou) : 0;
-                int zr_r = (init_deg1[(size_t)xc.ou] && !copied_src[(size_t)(xc.vo ^ 1)] && !copied_dst[(size_t)xc.ou])
-                           ? trailing_2n_suffix_len(xc.vo ^ 1) : 0;
-                if (zr_l > 0 && zr_l >= zr_r) {
-                    tail_copies.push_back({xc.ou, zr_l, xc.vo, xc.ovl});
-                    copied_src[(size_t)xc.ou] = 1; copied_dst[(size_t)(xc.vo ^ 1)] = 1;
-                } else if (zr_r > 0) {
-                    tail_copies.push_back({xc.vo ^ 1, zr_r, xc.ou ^ 1, xc.ovl});
-                    copied_src[(size_t)(xc.vo ^ 1)] = 1; copied_dst[(size_t)xc.ou] = 1;
-                }
-            }
-            for (const auto& xc : xcuts) {
-                remove_u_edge(xc.ou, xc.vo);
-            }
-            for (const auto& tc : tail_copies) {
-                copy_suffix_to(tc.src_ou, tc.zr, tc.dst_ou, tc.ovl);
-            }
-            int xcut = (int)xcuts.size();
             if (xcut > 0) {
                 changes += xcut;
                 n_sg_xcut += (uint64_t)xcut;
                 compact_unitig_chains();
                 bp_dirty = true;
             }
-
-            // 5.0b: Unified monotone Trio phase-flow pruning:
-            //   Propagate direct strict-1n parental source masks (1=PAT, 2=MAT, 4=UNK/dead-end/repeat)
-            //   across unphased/weakly-phased/2n unitigs (least fixed point, order-independent).
-            //   In a bidirected graph, downstream sink mask dst_mask(x) == src_mask(x ^ 1).
-            //   Prune: (i) impossible cross-phase diagonal edges x -> y (pure opposite src_mask[x],
-            //   dst_mask(y)) whenever both x and y retain a same-phase continuation;
-            //   (ii) short (1,1) cross-phase Z-bar nodes b bridging opposite-phase L and R that each
-            //   retain a same-phase continuation (logging dropped bp to n_superbridge_killed_bp);
-            //   (iii) redundant cross-phase trapezoid diagonals b -> v_p exiting a 2-in {PAT,MAT}
-            //   bridge H -> {a (p), b (0/0)} where a -> v_p already carries p and b -> v_{-p} carries -p.
-            std::vector<uint8_t> base_mask(Nu, 4);
-            for (int32_t u = 0; u < Nu; ++u) {
-                if (!unitigs[u].alive || unitigs[u].is_circular || is_high_repeat(u)) { base_mask[u] = 4; continue; }
-                int p = trio_polarity(u);
-                if (p != 0 && is_strict_1n_phased(u, p)) base_mask[u] = (p > 0) ? 1 : 2;
-                else base_mask[u] = 0;
-            }
-            std::vector<uint8_t> src_mask((size_t)(2 * Nu), 0), in_q((size_t)(2 * Nu), 0);
-            std::vector<int32_t> fq;
-            fq.reserve((size_t)(2 * Nu));
-            for (int32_t x = 0; x < 2 * Nu; ++x) {
-                uint8_t bm = base_mask[x >> 1];
-                if (bm != 0) src_mask[(size_t)x] = bm;
-                else if (u_adj[x ^ 1].empty()) src_mask[(size_t)x] = 4;
-                if (src_mask[(size_t)x] != 0) { fq.push_back(x); in_q[(size_t)x] = 1; }
-            }
-            for (size_t qh = 0; qh < fq.size(); ++qh) {
-                int32_t x = fq[qh];
-                in_q[(size_t)x] = 0;
-                uint8_t mx = src_mask[(size_t)x];
-                for (const auto& e : u_adj[x]) {
-                    int32_t y = e.to;
-                    if (base_mask[y >> 1] != 0 || u_adj[y ^ 1].empty()) continue;
-                    uint8_t nm = (uint8_t)(src_mask[(size_t)y] | mx);
-                    if (nm != src_mask[(size_t)y]) {
-                        src_mask[(size_t)y] = nm;
-                        if (!in_q[(size_t)y]) { fq.push_back(y); in_q[(size_t)y] = 1; }
-                    }
-                }
-            }
-            for (int32_t x = 0; x < 2 * Nu; ++x) if (src_mask[x] == 0) src_mask[x] = 4;
-
-            auto is_pure = [](uint8_t m) -> bool { return m == 1 || m == 2; };
-            auto has_alt_out = [&](int32_t x, int32_t skip_y, uint8_t want) -> bool {
-                for (const auto& e : u_adj[x]) {
-                    if (e.to == skip_y) continue;
-                    if (src_mask[e.to ^ 1] == want) return true;
-                }
-                return false;
-            };
-
-            struct DiagEdge { int32_t ovl, x, y; uint8_t sx, dy; };
-            std::vector<DiagEdge> diags;
-            for (int32_t x = 0; x < 2 * Nu; ++x) {
-                if (base_mask[x >> 1] == 4) continue;
-                uint8_t sx = src_mask[x];
-                if (!is_pure(sx)) continue;
-                for (const auto& e : u_adj[x]) {
-                    int32_t y = e.to;
-                    if (x > (y ^ 1) || (x >> 1) == (y >> 1) || base_mask[y >> 1] == 4) continue;
-                    uint8_t dy = src_mask[y ^ 1];
-                    if (is_pure(dy) && dy != sx && has_alt_out(x, y, sx) && has_alt_out(y ^ 1, x ^ 1, dy)) {
-                        diags.push_back({e.ovl_rle, x, y, sx, dy});
-                    }
-                }
-            }
-            // (iii) Diploid-exclusion trapezoid diagonals exiting a {PAT,MAT}-fed 2-out bridge H
-            for (int32_t H = 0; H < 2 * Nu; ++H) {
-                int32_t hu = H >> 1;
-                if (base_mask[hu] != 0 || unitigs[hu].duplicated) continue;
-                if (u_adj[H ^ 1].size() != 2 || u_adj[H].size() != 2) continue;
-                uint8_t si0 = src_mask[u_adj[H ^ 1][0].to ^ 1];
-                uint8_t si1 = src_mask[u_adj[H ^ 1][1].to ^ 1];
-                if (!is_pure(si0) || !is_pure(si1) || si0 == si1) continue;
-                int32_t o0 = u_adj[H][0].to, o1 = u_adj[H][1].to;
-                for (int sw = 0; sw < 2; ++sw) {
-                    int32_t a = sw ? o1 : o0;
-                    int32_t b = sw ? o0 : o1;
-                    uint8_t pa = base_mask[a >> 1];
-                    if (!is_pure(pa) || base_mask[b >> 1] != 0) continue;
-                    if (u_adj[a ^ 1].size() != 1 || u_adj[b ^ 1].size() != 1) continue;
-                    uint8_t pb = (uint8_t)(3u ^ pa);
-                    bool b_has_pb = false;
-                    for (const auto& eb : u_adj[b]) if (base_mask[eb.to >> 1] == pb) { b_has_pb = true; break; }
-                    if (!b_has_pb) continue;
-                    for (const auto& eb : u_adj[b]) {
-                        int32_t vp = eb.to;
-                        if (base_mask[vp >> 1] != pa) continue;
-                        bool a_hits_vp = false;
-                        for (const auto& ea : u_adj[a]) if (ea.to == vp) { a_hits_vp = true; break; }
-                        if (a_hits_vp) diags.push_back({eb.ovl_rle, b, vp, pb, pa});
-                    }
-                }
-            }
-            std::sort(diags.begin(), diags.end(), [](const DiagEdge& a, const DiagEdge& b) {
-                if (a.ovl != b.ovl) return a.ovl < b.ovl;
-                int32_t al = std::min(a.x, a.y ^ 1), ah = std::max(a.x, a.y ^ 1);
-                int32_t bl = std::min(b.x, b.y ^ 1), bh = std::max(b.x, b.y ^ 1);
-                if (al != bl) return al < bl;
-                return ah < bh;
-            });
+            // 5.0b: Remove short (1,1) unphased cross-parental bridges L -> b -> R where L and R
+            //       have opposite strong polarity and each already continues to a same-polarity unitig.
             int xbr = 0;
-            for (const auto& d : diags) {
-                bool exists = false;
-                for (const auto& e : u_adj[d.x]) if (e.to == d.y) { exists = true; break; }
-                if (!exists) continue;
-                if (has_alt_out(d.x, d.y, d.sx) && has_alt_out(d.y ^ 1, d.x ^ 1, d.dy)) {
-                    remove_u_edge(d.x, d.y);
-                    xbr++;
+            for (int32_t b = 0; b < Nu; ++b) {
+                if (!unitigs[b].alive || unitigs[b].is_circular) continue;
+                if (unitigs[b].est_bp >= (int32_t)(2.5 * med_read_bp)) continue;
+                if (u_adj[2 * b].size() != 1 || u_adj[2 * b + 1].size() != 1) continue;
+                if (trio_polarity(b) != 0) continue;
+                int32_t L = u_adj[2 * b + 1][0].to ^ 1;
+                int32_t R = u_adj[2 * b][0].to;
+                int32_t uL = L >> 1, uR = R >> 1;
+                if (uL == b || uR == b || uL == uR || !unitigs[uL].alive || !unitigs[uR].alive) continue;
+                int pL = trio_polarity(uL), pR = trio_polarity(uR);
+                if (pL * pR >= 0 || !is_strict_1n_phased(uL, pL) || !is_strict_1n_phased(uR, pR)) continue;
+                bool L_has_same = false, R_has_same = false;
+                for (const auto& e : u_adj[L]) {
+                    if ((e.to >> 1) != b && trio_polarity(e.to >> 1) == pL) { L_has_same = true; break; }
                 }
-            }
-            // (ii) Short (1,1) unphased/weakly-phased cross-phase Z-bar nodes L -> b -> R
-            if (xbr == 0) {
-                for (int32_t b = 0; b < Nu; ++b) {
-                    if (base_mask[b] != 0) continue;
-                    if (unitigs[b].est_bp >= (int32_t)(2.5 * med_read_bp)) continue;
-                    if (u_adj[2 * b].size() != 1 || u_adj[2 * b + 1].size() != 1) continue;
-                    uint8_t sb = src_mask[2 * b];
-                    uint8_t db = src_mask[2 * b + 1];
-                    if (!is_pure(sb) || !is_pure(db) || sb == db) continue;
-                    int32_t L = u_adj[2 * b + 1][0].to ^ 1;
-                    int32_t R = u_adj[2 * b][0].to;
-                    if ((L >> 1) == b || (R >> 1) == b || (L >> 1) == (R >> 1)) continue;
-                    if (has_alt_out(L, 2 * b, sb) && has_alt_out(R ^ 1, 2 * b + 1, db)) {
-                        out.n_superbridge_killed_bp += (uint64_t)std::max(0, unitigs[b].est_bp);
-                        out.n_superbridges_reduced++;
-                        kill_unitig(b);
-                        xbr++;
-                    }
+                for (const auto& e : u_adj[R ^ 1]) {
+                    if ((e.to >> 1) != b && trio_polarity(e.to >> 1) == pR) { R_has_same = true; break; }
+                }
+                if (L_has_same && R_has_same) {
+                    kill_unitig(b);
+                    xbr++;
                 }
             }
             if (xbr > 0) {
@@ -1348,17 +977,14 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
             int32_t max_bp = 0;
             for (size_t i = 0; i < u_adj[ou].size(); ++i) {
                 int32_t cur = u_adj[ou][i].to;
-                int32_t prev_ovl = 0;
                 for (int step = 0; step < 4; ++step) {
                     int32_t cu = cur >> 1;
                     if (!unitigs[cu].alive) { brs[i].dead = true; break; }
                     brs[i].uids.push_back(cu);
-                    if (step == 0) brs[i].bp += unitigs[cu].est_bp;
-                    else brs[i].bp += std::max(1, unitigs[cu].est_bp - (int32_t)(prev_ovl * 1.33));
+                    brs[i].bp += unitigs[cu].est_bp;
                     if (step > 0 && u_adj[cur ^ 1].size() > 1) break;
                     if (u_adj[cur].empty()) { brs[i].dead = true; break; }
                     if (u_adj[cur].size() > 1) break;
-                    prev_ovl = u_adj[cur][0].ovl_rle;
                     cur = u_adj[cur][0].to;
                 }
                 if (!brs[i].dead) any_live = true;
@@ -1378,205 +1004,6 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
             }
         }
         if (changes > 0) { compact_unitig_chains(); bp_dirty = true; }
-
-        // 5b0. Parallel 1-unitig arm deduplication (both closed and open-flank ou -> {a, b, ...} -> w):
-        //      Collapse arms whose stitched RLE path is byte-identical (0 SNPs, 0 non-HP indels)
-        //      or share the same parental polarity.
-        {
-            int par_pop = 0;
-            const int32_t max_arm_bp = (int32_t)(6 * med_read_bp);
-            for (int32_t ou = 0; ou < 2 * Nu; ++ou) {
-                if (!unitigs[ou >> 1].alive || unitigs[ou >> 1].is_circular) continue;
-                if (u_adj[ou].size() < 2 || u_adj[ou].size() > 32) continue;
-                uint64_t sig = nb_sig(ou);
-                if (seen_sig_5b0[(size_t)ou] == sig) continue;
-                seen_sig_5b0[(size_t)ou] = sig;
-                struct Arm { int32_t arm, w, ov_sa, ov_ad; };
-                std::vector<Arm> arms;
-                for (const auto& e : u_adj[ou]) {
-                    int32_t a = e.to;
-                    int32_t ua = a >> 1;
-                    if (!unitigs[ua].alive || unitigs[ua].is_circular) continue;
-                    if (ua == (ou >> 1) || unitigs[ua].est_bp > max_arm_bp) continue;
-                    if (u_adj[a].size() == 1 && u_adj[a ^ 1].size() == 1) {
-                        int32_t w = u_adj[a][0].to;
-                        if ((w >> 1) != (ou >> 1) && (w >> 1) != ua && ou < (w ^ 1)) {
-                            arms.push_back({a, w, e.ovl_rle, u_adj[a][0].ovl_rle});
-                        }
-                    }
-                }
-                if (arms.size() < 2) continue;
-                std::sort(arms.begin(), arms.end(), [](const Arm& x, const Arm& y) {
-                    if (x.w != y.w) return x.w < y.w;
-                    return x.arm < y.arm;
-                });
-                for (size_t i = 0; i < arms.size(); ) {
-                    size_t j = i + 1;
-                    while (j < arms.size() && arms[j].w == arms[i].w) ++j;
-                    if (j - i >= 2) {
-                        std::vector<std::string> rle_cache(j - i);
-                        std::vector<uint8_t> rle_done(j - i, 0);
-                        auto get_arm_rle = [&](size_t idx) -> const std::string& {
-                            if (!rle_done[idx - i]) {
-                                rle_cache[idx - i] = spell_path_rle(ou, arms[idx].arm, arms[idx].ov_sa, arms[idx].w, arms[idx].ov_ad);
-                                rle_done[idx - i] = 1;
-                            }
-                            return rle_cache[idx - i];
-                        };
-                        for (size_t p = i; p < j; ++p) {
-                            int32_t ua = arms[p].arm >> 1;
-                            if (!unitigs[ua].alive) continue;
-                            for (size_t q = p + 1; q < j; ++q) {
-                                int32_t ub = arms[q].arm >> 1;
-                                if (!unitigs[ua].alive || !unitigs[ub].alive || ua == ub) continue;
-                                int pa = trio_polarity(ua), pb = trio_polarity(ub);
-                                int rpa = raw_trio_pol(ua), rpb = raw_trio_pol(ub);
-                                if (trio.active && (pa * pb < 0 || rpa * rpb < 0)) continue;
-                                int32_t da_r = unitigs[ua].est_rle - arms[p].ov_sa - arms[p].ov_ad;
-                                int32_t db_r = unitigs[ub].est_rle - arms[q].ov_sa - arms[q].ov_ad;
-                                bool close_rle = (std::abs(da_r - db_r) <= 256);
-                                bool same_trio = (trio.active && pa != 0 && pa == pb && close_rle &&
-                                                  !is_high_repeat(ua) && !is_high_repeat(ub));
-                                bool rle_eq = false;
-                                if (!same_trio && close_rle) {
-                                    const std::string& ra = get_arm_rle(p);
-                                    const std::string& rb = get_arm_rle(q);
-                                    rle_eq = (!ra.empty() && ra == rb);
-                                }
-                                if (same_trio || rle_eq) {
-                                    int32_t ku = arm_weaker(ua, ub) ? ua : ub;
-                                    if (same_trio && !rle_eq) {
-                                        out.n_superbridge_killed_bp += (uint64_t)std::max(0, unitigs[ku].est_bp);
-                                    }
-                                    kill_unitig(ku);
-                                    ++par_pop;
-                                    out.n_err_bubbles_popped++;
-                                }
-                            }
-                        }
-                    }
-                    i = j;
-                }
-            }
-            if (par_pop > 0) {
-                changes += par_pop;
-                compact_unitig_chains();
-                bp_dirty = true;
-            }
-        }
-
-        // 5b1. Local exact-RLE non-disconnecting unitig containment elimination:
-        //      If a short unitig `a` (<= 3 * med_read_bp) shares a branching endpoint with a
-        //      longer unitig `b`, `rle(a)` is an exact substring of `rle(b)`'s matching prefix
-        //      (0 substitutions, 0 non-HP indels), removing `a` leaves every neighbor with
-        //      degree >= 1, and in Trio mode an unphased `a` is not asymmetrically dropped
-        //      into a phased `b` while linking to the opposite haplotype, remove `a`.
-        {
-            int cont_pop = 0;
-            const int32_t max_c_bp = (int32_t)(3 * med_read_bp);
-            std::vector<int32_t> to_kill;
-            std::vector<uint8_t> marked((size_t)Nu, 0);
-            for (int32_t ou = 0; ou < 2 * Nu; ++ou) {
-                if (!unitigs[ou >> 1].alive || u_adj[ou].size() < 2 || u_adj[ou].size() > 32) continue;
-                uint64_t sig = nb_sig(ou);
-                if (seen_sig_5b1[(size_t)ou] == sig) continue;
-                seen_sig_5b1[(size_t)ou] = sig;
-                const auto& outs = u_adj[ou];
-                for (size_t i = 0; i < outs.size(); ++i) {
-                    int32_t a = outs[i].to;
-                    int32_t ua = a >> 1;
-                    if (marked[(size_t)ua] || !unitigs[ua].alive || unitigs[ua].is_circular) continue;
-                    if (ua == (ou >> 1) || unitigs[ua].est_bp > max_c_bp) continue;
-                    bool safe_deg = true;
-                    for (const auto& ea : u_adj[a]) {
-                        if (u_adj[ea.to ^ 1].size() < 2) { safe_deg = false; break; }
-                    }
-                    if (!safe_deg) continue;
-                    for (const auto& ea : u_adj[a ^ 1]) {
-                        if (u_adj[ea.to ^ 1].size() < 2) { safe_deg = false; break; }
-                    }
-                    if (!safe_deg) continue;
-                    std::string ra;
-                    int pa = trio_polarity(ua);
-                    if (pa == 0) pa = raw_trio_pol(ua);
-                    for (size_t j = 0; j < outs.size(); ++j) {
-                        if (i == j) continue;
-                        int32_t b = outs[j].to;
-                        int32_t ub = b >> 1;
-                        if (marked[(size_t)ub] || ua == ub || !unitigs[ub].alive || unitigs[ub].is_circular) continue;
-                        if (unitigs[ub].est_bp + 50 < unitigs[ua].est_bp) continue;
-                        if (trio.active) {
-                            int pb = trio_polarity(ub);
-                            if (pb == 0) pb = raw_trio_pol(ub);
-                            if (pa * pb < 0) continue;
-                            if (pa == 0 && pb != 0) {
-                                bool opp_nb = false;
-                                for (int d = 0; d < 2 && !opp_nb; ++d) {
-                                    for (const auto& ea : u_adj[2 * ua + d]) {
-                                        int pn = trio_polarity(ea.to >> 1);
-                                        if (pn == 0) pn = raw_trio_pol(ea.to >> 1);
-                                        if (pn == -pb) { opp_nb = true; break; }
-                                    }
-                                }
-                                if (opp_nb) continue;
-                            }
-                        }
-                        if (ra.empty()) ra = carina::rle_encode(spell_ou_tmp(a)).bases;
-                        if (ra.empty()) break;
-                        int32_t need_bp = unitigs[ua].est_bp + (int32_t)(std::max(outs[i].ovl_rle, outs[j].ovl_rle) * 1.4) + 2000;
-                        const auto& Ub = unitigs[ub];
-                        std::string sb;
-                        sb.reserve((size_t)std::min(Ub.est_bp, need_bp + med_read_bp) + 256);
-                        if ((b & 1) == 0) {
-                            for (size_t k = 0; k < Ub.onodes.size(); ++k) {
-                                std::string rs = decode_nd(Ub.onodes[k]);
-                                if (k == 0) sb = std::move(rs);
-                                else stitch_base_pair(sb, rs, Ub.ovls[k - 1]);
-                                if ((int32_t)sb.size() >= need_bp) break;
-                            }
-                        } else {
-                            for (int k = (int)Ub.onodes.size() - 1; k >= 0; --k) {
-                                std::string rs = decode_nd(Ub.onodes[k] ^ 1);
-                                if (k == (int)Ub.onodes.size() - 1) sb = std::move(rs);
-                                else stitch_base_pair(sb, rs, Ub.ovls[k]);
-                                if ((int32_t)sb.size() >= need_bp) break;
-                            }
-                        }
-                        std::string rb = carina::rle_encode(sb).bases;
-                        if (rb.size() > ra.size() || (rb.size() == ra.size() && arm_weaker(ua, ub))) {
-                            if (rb.find(ra) != std::string::npos) {
-                                marked[(size_t)ua] = 1;
-                                to_kill.push_back(ua);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            std::sort(to_kill.begin(), to_kill.end(), [&](int32_t x, int32_t y) {
-                if (unitigs[x].est_bp != unitigs[y].est_bp) return unitigs[x].est_bp < unitigs[y].est_bp;
-                return x < y;
-            });
-            for (int32_t ua : to_kill) {
-                if (!unitigs[ua].alive) continue;
-                bool safe_deg = true;
-                for (int dir = 0; dir < 2 && safe_deg; ++dir) {
-                    for (const auto& ea : u_adj[2 * ua + dir]) {
-                        if (u_adj[ea.to ^ 1].size() < 2) { safe_deg = false; break; }
-                    }
-                }
-                if (safe_deg) {
-                    kill_unitig(ua);
-                    ++cont_pop;
-                    out.n_err_bubbles_popped++;
-                }
-            }
-            if (cont_pop > 0) {
-                changes += cont_pop;
-                compact_unitig_chains();
-                bp_dirty = true;
-            }
-        }
 
         // 5b. Bounded-size superbubble & error/same-haplotype bubble popping (<= 32 interior nodes)
         int bub_pop = 0;
@@ -1636,87 +1063,22 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
                     u_adj[a][0].to == sink && u_adj[b][0].to == sink) {
                     int pa = trio_polarity(ua), pb = trio_polarity(ub);
                     int pou = trio_polarity(ou >> 1), psink = trio_polarity(sink >> 1);
-                    bool opp_trio = (trio.active && pa * pb < 0);
                     bool same_trio = (trio.active && pa != 0 && pb != 0 && pa == pb);
                     bool same_flank = (trio.active && pou != 0 && pou == psink && pa != -pou && pb != -pou &&
                                        std::max(unitigs[ua].est_bp, unitigs[ub].est_bp) < (int32_t)(4.0 * med_read_bp));
                     size_t na = unitigs[ua].onodes.size(), nb = unitigs[ub].onodes.size();
                     float da = unitigs[ua].mean_depth, db = unitigs[ub].mean_depth;
-                    bool tiny_err = (!opp_trio && std::min(na, nb) <= 2 && std::max(unitigs[ua].est_bp, unitigs[ub].est_bp) < (int32_t)(2.2 * med_read_bp) &&
+                    bool tiny_err = (std::min(na, nb) <= 2 && std::max(unitigs[ua].est_bp, unitigs[ub].est_bp) < (int32_t)(2.2 * med_read_bp) &&
                                      (std::max(na, nb) >= std::min(na, nb) * 2 || std::min(da, db) < 0.35f * std::max(da, db)));
                     if (same_trio || same_flank || tiny_err) {
                         bool kill_a = false;
                         if (same_flank && pa == pou && pb != pou) kill_a = false;
                         else if (same_flank && pb == pou && pa != pou) kill_a = true;
-                        else kill_a = arm_weaker(ua, ub);
+                        else kill_a = (na != nb) ? (na < nb) :
+                                      (unitigs[ua].est_bp != unitigs[ub].est_bp ? unitigs[ua].est_bp < unitigs[ub].est_bp : da < db);
                         kill_unitig(kill_a ? ua : ub);
                         bub_pop++;
                         out.n_err_bubbles_popped++;
-                    }
-                    continue;
-                }
-            }
-
-            // Case 1b: Closed k-arm (k >= 3) simple parallel bubble ou -> {a_1, ..., a_k} -> sink.
-            // Thin lowest-support redundant arms of matching net RLE span down to a diploid pair (k = 2),
-            // or k = 1 when both flanks carry the same haplotype or all arms share one parental polarity.
-            if (visited_sb.size() >= 3 && u_adj[ou].size() == visited_sb.size() && u_adj[sink ^ 1].size() == visited_sb.size()) {
-                struct PArm { int32_t uid; int pol; };
-                std::vector<PArm> parms;
-                parms.reserve(u_adj[ou].size());
-                bool all_simple = (!is_high_repeat(ou >> 1) && !is_high_repeat(sink >> 1));
-                int32_t min_net = 1000000000, max_net = -1000000000;
-                for (const auto& e : u_adj[ou]) {
-                    int32_t a = e.to;
-                    int32_t ua = a >> 1;
-                    if (ua == (ou >> 1) || ua == (sink >> 1) || !unitigs[ua].alive || unitigs[ua].is_circular ||
-                        is_high_repeat(ua) || unitigs[ua].est_bp >= (int32_t)(6.0 * med_read_bp) ||
-                        u_adj[a].size() != 1 || u_adj[a ^ 1].size() != 1 || u_adj[a][0].to != sink) {
-                        all_simple = false;
-                        break;
-                    }
-                    int32_t nr = unitigs[ua].est_rle - e.ovl_rle - u_adj[a][0].ovl_rle;
-                    min_net = std::min(min_net, nr);
-                    max_net = std::max(max_net, nr);
-                    parms.push_back({ua, trio_polarity(ua)});
-                }
-                const int32_t max_spread = std::max<int32_t>(512, med_read_bp / 10);
-                if (all_simple && parms.size() >= 3 && (max_net - min_net) <= max_spread) {
-                    std::sort(parms.begin(), parms.end(), [&](const PArm& x, const PArm& y) {
-                        return arm_weaker(y.uid, x.uid);
-                    });
-                    int pou = trio_polarity(ou >> 1), psink = trio_polarity(sink >> 1);
-                    int best_p = -1, best_m = -1, best_0 = -1, second_0 = -1;
-                    for (size_t i = 0; i < parms.size(); ++i) {
-                        if (parms[i].pol > 0) { if (best_p < 0) best_p = (int)i; }
-                        else if (parms[i].pol < 0) { if (best_m < 0) best_m = (int)i; }
-                        else { if (best_0 < 0) best_0 = (int)i; else if (second_0 < 0) second_0 = (int)i; }
-                    }
-                    std::vector<uint8_t> keep(parms.size(), 0);
-                    bool same_flank = (trio.active && pou != 0 && pou == psink && ((pou > 0) ? (best_m < 0) : (best_p < 0)));
-                    if (same_flank) {
-                        int pick = (pou > 0 && best_p >= 0) ? best_p : ((pou < 0 && best_m >= 0) ? best_m : 0);
-                        keep[(size_t)pick] = 1;
-                    } else if (best_p >= 0 && best_m >= 0) {
-                        keep[(size_t)best_p] = 1;
-                        keep[(size_t)best_m] = 1;
-                    } else if (best_p >= 0) {
-                        keep[(size_t)best_p] = 1;
-                        if (best_0 >= 0) keep[(size_t)best_0] = 1;
-                    } else if (best_m >= 0) {
-                        keep[(size_t)best_m] = 1;
-                        if (best_0 >= 0) keep[(size_t)best_0] = 1;
-                    } else {
-                        keep[(size_t)best_0] = 1;
-                        keep[(size_t)second_0] = 1;
-                    }
-                    for (size_t i = 0; i < parms.size(); ++i) {
-                        if (!keep[i] && unitigs[parms[i].uid].alive) {
-                            out.n_superbridge_killed_bp += (uint64_t)std::max(0, unitigs[parms[i].uid].est_bp);
-                            kill_unitig(parms[i].uid);
-                            bub_pop++;
-                            out.n_err_bubbles_popped++;
-                        }
                     }
                     continue;
                 }
@@ -1793,202 +1155,6 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
             bp_dirty = true;
         }
 
-        // 5.1 Unitig-level bidirected dominated-chord pruning (strictly twin-symmetric,
-        //     never lowers any surviving vertex's out-degree below 1; skips verified same-polarity edges).
-        if (changes == 0) {
-            std::vector<int32_t> best_out((size_t)(2 * Nu), 0), odeg((size_t)(2 * Nu), 0);
-            for (int32_t ou = 0; ou < 2 * Nu; ++ou) {
-                if (!unitigs[ou >> 1].alive) continue;
-                odeg[(size_t)ou] = (int32_t)u_adj[ou].size();
-                for (const auto& e : u_adj[ou]) {
-                    if (e.ovl_rle > best_out[(size_t)ou]) best_out[(size_t)ou] = e.ovl_rle;
-                }
-            }
-            struct DomE { int32_t ovl, m_best, a, b; };
-            std::vector<DomE> dcands;
-            for (int32_t ou = 0; ou < 2 * Nu; ++ou) {
-                if (odeg[(size_t)ou] < 2) continue;
-                for (const auto& e : u_adj[ou]) {
-                    int32_t vo = e.to;
-                    if (ou > (vo ^ 1) || odeg[(size_t)(vo ^ 1)] < 2) continue;
-                    if (trio.active) {
-                        int pu = trio_polarity(ou >> 1), pv = trio_polarity(vo >> 1);
-                        if (pu == 0) pu = raw_trio_pol(ou >> 1);
-                        if (pv == 0) pv = raw_trio_pol(vo >> 1);
-                        if (pu != 0 && pu == pv) continue;
-                    }
-                    int32_t m_best = std::min(best_out[(size_t)ou], best_out[(size_t)(vo ^ 1)]);
-                    if (m_best > 0 && (double)e.ovl_rle < 0.75 * (double)m_best) {
-                        dcands.push_back({e.ovl_rle, m_best, ou, vo});
-                    }
-                }
-            }
-            if (!dcands.empty()) {
-                std::sort(dcands.begin(), dcands.end(), [](const DomE& x, const DomE& y) {
-                    const int64_t lhs = (int64_t)x.ovl * (int64_t)y.m_best;
-                    const int64_t rhs = (int64_t)y.ovl * (int64_t)x.m_best;
-                    if (lhs != rhs) return lhs < rhs;
-                    if (x.ovl != y.ovl) return x.ovl < y.ovl;
-                    if (x.a != y.a) return x.a < y.a;
-                    return x.b < y.b;
-                });
-                int dcut = 0;
-                for (const auto& dc : dcands) {
-                    if (u_adj[dc.a].size() >= 2 && u_adj[dc.b ^ 1].size() >= 2) {
-                        bool exists = false;
-                        for (const auto& e : u_adj[dc.a]) if (e.to == dc.b) { exists = true; break; }
-                        if (exists) { remove_u_edge(dc.a, dc.b); ++dcut; }
-                    }
-                }
-                if (dcut > 0) {
-                    changes += dcut;
-                    compact_unitig_chains();
-                    bp_dirty = true;
-                }
-            }
-        }
-
-        // 5b2. Y-parallel redundant edge pruning:
-        //      If ou -> a -> w (shared a: in_deg >= 2, out_deg == 1) and ou -> b -> w
-        //      (dedicated b: in_deg == 1, out_deg == 1) share matching net RLE span and either
-        //      have strictly identical stitched RLE sequence or `b` matches a strictly-1n phased
-        //      `ou` while `a` is shared with an opposite-polarity predecessor, drop edge ou -> a.
-        if (changes == 0) {
-            auto arm_pol = [&](int32_t u) -> int {
-                int p = trio_polarity(u);
-                if (p != 0 || is_high_repeat(u) || (double)unitigs[u].mean_compat >= 1.65 * local_1n(u)) return p;
-                return raw_trio_pol(u);
-            };
-            const int32_t max_y_bp = (int32_t)(4 * med_read_bp);
-            struct YEdge { int32_t ovl, a_ou, b_ou; };
-            std::vector<YEdge> ydrops;
-            for (int32_t ou = 0; ou < 2 * Nu; ++ou) {
-                if (!unitigs[ou >> 1].alive || unitigs[ou >> 1].is_circular) continue;
-                if (u_adj[ou].size() < 2 || u_adj[ou].size() > 32) continue;
-                uint64_t sig = nb_sig(ou);
-                if (seen_sig_5b2[(size_t)ou] == sig) continue;
-                seen_sig_5b2[(size_t)ou] = sig;
-                const auto& outs = u_adj[ou];
-                int pou = trio_polarity(ou >> 1);
-                bool ou_strict_1n = (trio.active && pou != 0 && is_strict_1n_phased(ou >> 1, pou));
-                for (size_t i = 0; i < outs.size(); ++i) {
-                    int32_t a = outs[i].to;
-                    int32_t ua = a >> 1;
-                    if (!unitigs[ua].alive || unitigs[ua].is_circular || ua == (ou >> 1)) continue;
-                    if (unitigs[ua].est_bp > max_y_bp) continue;
-                    if (u_adj[a].size() != 1 || u_adj[a ^ 1].size() < 2) continue;
-                    int32_t w = u_adj[a][0].to;
-                    int32_t ov_aw = u_adj[a][0].ovl_rle;
-                    if ((w >> 1) == (ou >> 1) || (w >> 1) == ua) continue;
-                    int pa = arm_pol(ua);
-                    bool a_has_opp_pred = false;
-                    if (ou_strict_1n && pa != pou) {
-                        for (const auto& ep : u_adj[a ^ 1]) {
-                            int32_t pred = ep.to ^ 1;
-                            if (pred != ou && trio_polarity(pred >> 1) == -pou) { a_has_opp_pred = true; break; }
-                        }
-                    }
-                    std::string ra;
-                    for (size_t j = 0; j < outs.size(); ++j) {
-                        if (i == j) continue;
-                        int32_t b = outs[j].to;
-                        int32_t ub = b >> 1;
-                        if (!unitigs[ub].alive || unitigs[ub].is_circular || ub == ua || ub == (ou >> 1)) continue;
-                        if (unitigs[ub].est_bp > max_y_bp) continue;
-                        if (u_adj[b ^ 1].size() != 1 || u_adj[b].size() != 1 || u_adj[b][0].to != w) continue;
-                        int32_t ov_bw = u_adj[b][0].ovl_rle;
-                        int pb = arm_pol(ub);
-                        if (trio.active) {
-                            if (pou != 0 && pa == pou && pb != pou) continue;
-                            if (pou != 0 && pb * pou < 0) continue;
-                        }
-                        int32_t da_r = unitigs[ua].est_rle - outs[i].ovl_rle - ov_aw;
-                        int32_t db_r = unitigs[ub].est_rle - outs[j].ovl_rle - ov_bw;
-                        if (std::abs(da_r - db_r) > 256) continue;
-                        bool phase_alt = (a_has_opp_pred && pb == pou && !is_high_repeat(ua) && !is_high_repeat(ub));
-                        if (!phase_alt) {
-                            if (ra.empty()) ra = spell_path_rle(ou, a, outs[i].ovl_rle, w, ov_aw);
-                            if (ra.empty()) break;
-                            std::string rb = spell_path_rle(ou, b, outs[j].ovl_rle, w, ov_bw);
-                            if (ra != rb) continue;
-                        }
-                        ydrops.push_back({outs[i].ovl_rle, ou, a});
-                        break;
-                    }
-                }
-            }
-            if (!ydrops.empty()) {
-                std::sort(ydrops.begin(), ydrops.end(), [](const YEdge& x, const YEdge& y) {
-                    if (x.ovl != y.ovl) return x.ovl < y.ovl;
-                    if (x.a_ou != y.a_ou) return x.a_ou < y.a_ou;
-                    return x.b_ou < y.b_ou;
-                });
-                int ycut = 0;
-                for (const auto& yd : ydrops) {
-                    if (u_adj[yd.a_ou].size() >= 2 && u_adj[yd.b_ou ^ 1].size() >= 2) {
-                        bool exists = false;
-                        for (const auto& e : u_adj[yd.a_ou]) if (e.to == yd.b_ou) { exists = true; break; }
-                        if (exists) { remove_u_edge(yd.a_ou, yd.b_ou); ++ycut; }
-                    }
-                }
-                if (ycut > 0) {
-                    changes += ycut;
-                    compact_unitig_chains();
-                    bp_dirty = true;
-                }
-            }
-        }
-
-        // 5b3. Exact diploid K_{2,2} phase-boundary X-crossing resolution ({a1, a2} -> {b1, b2}):
-        //      In Trio mode, resolve strictly when at least one side is opposite-phase (PAT, MAT),
-        //      neither side is same-phase, and parental polarity uniquely matches cis or trans.
-        if (changes == 0 && trio.active) {
-            struct K22 { int32_t a1, a2, b1, b2; };
-            std::vector<K22> kops;
-            std::vector<uint8_t> touched((size_t)Nu, 0);
-            for (int32_t a1 = 0; a1 < 2 * Nu; ++a1) {
-                int32_t ua1 = a1 >> 1;
-                if (!unitigs[ua1].alive || unitigs[ua1].is_circular || touched[(size_t)ua1]) continue;
-                if (u_adj[a1].size() != 2) continue;
-                int32_t b1 = u_adj[a1][0].to, b2 = u_adj[a1][1].to;
-                if (u_adj[b1 ^ 1].size() != 2 || u_adj[b2 ^ 1].size() != 2) continue;
-                int32_t p1 = (u_adj[b1 ^ 1][0].to == (a1 ^ 1)) ? (u_adj[b1 ^ 1][1].to ^ 1) : (u_adj[b1 ^ 1][0].to ^ 1);
-                int32_t p2 = (u_adj[b2 ^ 1][0].to == (a1 ^ 1)) ? (u_adj[b2 ^ 1][1].to ^ 1) : (u_adj[b2 ^ 1][0].to ^ 1);
-                if (p1 != p2 || p1 == a1 || a1 > p1 || u_adj[p1].size() != 2) continue;
-                int32_t a2 = p1;
-                int32_t us[4] = {ua1, a2 >> 1, b1 >> 1, b2 >> 1};
-                bool ok_d = true;
-                for (int i = 0; i < 4 && ok_d; ++i) {
-                    if (!unitigs[us[i]].alive || unitigs[us[i]].is_circular || touched[(size_t)us[i]] || is_high_repeat(us[i])) ok_d = false;
-                    for (int j = i + 1; j < 4; ++j) if (us[i] == us[j]) ok_d = false;
-                }
-                if (!ok_d) continue;
-                int pa1 = trio_polarity(us[0]), pa2 = trio_polarity(us[1]);
-                int pb1 = trio_polarity(us[2]), pb2 = trio_polarity(us[3]);
-                if (pa1 * pa2 > 0 || pb1 * pb2 > 0 || (pa1 * pa2 == 0 && pb1 * pb2 == 0)) continue;
-                bool cis_ok = (pa1 * pb1 >= 0 && pa2 * pb2 >= 0);
-                bool trn_ok = (pa1 * pb2 >= 0 && pa2 * pb1 >= 0);
-                int cis_sc = pa1 * pb1 + pa2 * pb2;
-                int trn_sc = pa1 * pb2 + pa2 * pb1;
-                if (cis_ok && cis_sc >= 1 && (!trn_ok || cis_sc > trn_sc)) {
-                    kops.push_back({a1, a2, b1, b2});
-                    for (int32_t u : us) touched[(size_t)u] = 1;
-                } else if (trn_ok && trn_sc >= 1 && (!cis_ok || trn_sc > cis_sc)) {
-                    kops.push_back({a1, a2, b2, b1});
-                    for (int32_t u : us) touched[(size_t)u] = 1;
-                }
-            }
-            if (!kops.empty()) {
-                for (const auto& op : kops) {
-                    remove_u_edge(op.a1, op.b2);
-                    remove_u_edge(op.a2, op.b1);
-                }
-                changes += (int)kops.size();
-                compact_unitig_chains();
-                bp_dirty = true;
-            }
-        }
-
         // 5c. General 2-in -> H -> 2-out Homozygous Bridge Duplication & Phased Unzipping!
         int hb_ops = 0;
         if (changes == 0) {
@@ -2056,6 +1222,12 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
                                   (both_opp_strong && (double)unitigs[h_uid].mean_compat >= 0.75 * ref_1n) ||
                                   (!used_weak_pol && (in_opp_strong || out_opp_strong) && (double)unitigs[h_uid].mean_compat >= 1.05 * ref_1n);
                 bool h_ok_int = !has_phased_interior(h_uid);
+                if (!h_ok_int && both_opp_strong) {
+                    auto [i1c, i2c] = interior_trio_reads(h_uid);
+                    int imaj = std::max(i1c, i2c), imin = std::min(i1c, i2c);
+                    int pmaj = std::max(unitigs[h_uid].pre_trio1, unitigs[h_uid].pre_trio2);
+                    h_ok_int = !(pmaj >= 12 && imaj >= 4 && imaj >= 5 * imin + 1);
+                }
                 if (!h_ok_depth || !h_ok_int) continue;
 
                 bool ok_bridge = false;
@@ -2074,11 +1246,13 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
                     // directly adjacent to a (PAT, MAT) pair: both arms are preserved (one per haplotype) and
                     // immediately reconverge at a single shared non-repeat node W, so no long-range phase
                     // is guessed across the bubble and W becomes directly flanked by (PAT, MAT).
-                    auto is_closed_unphased_bub = [&](int32_t a, int32_t b, int32_t from_end) -> bool {
+                    auto is_closed_zero_bub = [&](int32_t a, int32_t b, int32_t from_end) -> bool {
                         int32_t ua = a >> 1, ub = b >> 1;
-                        if (is_high_repeat(ua) || is_high_repeat(ub)) return false;
-                        if (has_phased_interior(ua) || has_phased_interior(ub)) return false;
-                        if (is_trio_mixed(ua) || is_trio_mixed(ub)) return false;
+                        if (unitigs[ua].pre_trio1 != 0 || unitigs[ua].pre_trio2 != 0) return false;
+                        if (unitigs[ub].pre_trio1 != 0 || unitigs[ub].pre_trio2 != 0) return false;
+                        if (unitigs[ua].read_trio1 != 0 || unitigs[ua].read_trio2 != 0) return false;
+                        if (unitigs[ub].read_trio1 != 0 || unitigs[ub].read_trio2 != 0) return false;
+                        if (std::max(unitigs[ua].est_bp, unitigs[ub].est_bp) >= (int32_t)(4.0 * med_read_bp)) return false;
                         if (u_adj[a ^ 1].size() != 1 || u_adj[a ^ 1][0].to != (from_end ^ 1)) return false;
                         if (u_adj[b ^ 1].size() != 1 || u_adj[b ^ 1][0].to != (from_end ^ 1)) return false;
                         if (u_adj[a].size() != 1 || u_adj[b].size() != 1) return false;
@@ -2086,16 +1260,10 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
                         if (w != u_adj[b][0].to || (w >> 1) == h_uid || (w >> 1) == ua || (w >> 1) == ub) return false;
                         return !is_high_repeat(w >> 1) && u_adj[w ^ 1].size() == 2;
                     };
-                    auto prefer_swap = [&](int32_t p_anchor0, int32_t ua, int32_t ub) -> bool {
-                        int64_t da = (int64_t)unitigs[ua].pre_trio1 - (int64_t)unitigs[ua].pre_trio2;
-                        int64_t db = (int64_t)unitigs[ub].pre_trio1 - (int64_t)unitigs[ub].pre_trio2;
-                        if (da == db) return false;
-                        return (p_anchor0 > 0) ? (db > da) : (da > db);
-                    };
-                    if (pi0 * pi1 < 0 && po0 == 0 && po1 == 0 && is_closed_unphased_bub(o0, o1, H)) {
-                        ok_bridge = true; swap_out = prefer_swap(pi0, uo0, uo1);
-                    } else if (po0 * po1 < 0 && pi0 == 0 && pi1 == 0 && is_closed_unphased_bub(i0 ^ 1, i1 ^ 1, H ^ 1)) {
-                        ok_bridge = true; swap_out = prefer_swap(po0, ui0, ui1);
+                    if (pi0 * pi1 < 0 && po0 == 0 && po1 == 0 && is_closed_zero_bub(o0, o1, H)) {
+                        ok_bridge = true; swap_out = false;
+                    } else if (po0 * po1 < 0 && pi0 == 0 && pi1 == 0 && is_closed_zero_bub(i0 ^ 1, i1 ^ 1, H ^ 1)) {
+                        ok_bridge = true; swap_out = false;
                     }
                 }
 
@@ -2139,20 +1307,16 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
 
         // 5c2. Closed 2-exit unphased homozygous superbridge reduction (Trio mode):
         //      When a candidate 2n bridge H (2 opposite-phase inputs) opens into a short, strictly
-        //      closed acyclic DAG S (<= 16 nodes, unphased/single-site-noise) terminating at exactly 2
+        //      closed acyclic DAG S (<= 16 nodes, zero Trio hap-mers) terminating at exactly 2
         //      opposite-phase exits {o0, o1}, collapse S to its highest-support path P -> z -> {o0, o1}
         //      so compaction + Step 5c unzip the resulting single 2n bridge cleanly without guessing phase.
         if (changes == 0 && trio.active) {
             int sb_ops = 0;
             std::vector<uint8_t> touched(Nu, 0);
-            auto is_multi_site_phased = [&](int32_t uid) -> bool {
-                auto [u1, u2] = dedup_trio_counts(uid);
-                double umaj = std::max(u1, u2), umin = std::min(u1, u2);
-                return (umaj >= 2.0 * trio_site_kmers && umaj >= 4.0 * umin + 1.0);
-            };
             for (int32_t h_uid = 0; h_uid < Nu; ++h_uid) {
                 if (!unitigs[h_uid].alive || unitigs[h_uid].is_circular || unitigs[h_uid].duplicated || touched[h_uid]) continue;
-                if (is_high_repeat(h_uid) || is_trio_mixed(h_uid) || is_multi_site_phased(h_uid)) continue;
+                if (!is_likely_2n(h_uid) || has_phased_interior(h_uid)) continue;
+                if (unitigs[h_uid].pre_trio1 != 0 || unitigs[h_uid].pre_trio2 != 0) continue;
                 for (int dir = 0; dir < 2; ++dir) {
                     int32_t H = 2 * h_uid + dir;
                     if (u_adj[H ^ 1].size() != 2 || u_adj[H].size() < 2) continue;
@@ -2161,15 +1325,14 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
                     if (ui0 == h_uid || ui1 == h_uid || ui0 == ui1 || touched[ui0] || touched[ui1]) continue;
                     int pi0 = trio_polarity(ui0), pi1 = trio_polarity(ui1);
                     if (pi0 * pi1 >= 0) continue;
-                    double in_ref_1n = std::min(est_1n_compat, std::max(3.0, 0.5 * ((double)unitigs[ui0].mean_compat + unitigs[ui1].mean_compat)));
-                    if (!is_likely_2n(h_uid) && (double)unitigs[h_uid].mean_compat < 0.90 * in_ref_1n) continue;
 
                     auto is_int_cand = [&](int32_t w) -> bool {
                         int32_t wu = w >> 1;
                         if (wu == h_uid || wu == ui0 || wu == ui1 || !unitigs[wu].alive || unitigs[wu].is_circular) return false;
                         if (touched[wu]) return false;
                         if (unitigs[wu].est_bp >= (int32_t)(2.5 * med_read_bp)) return false;
-                        if (is_high_repeat(wu) || is_trio_mixed(wu) || is_multi_site_phased(wu)) return false;
+                        if (is_high_repeat(wu)) return false;
+                        if (unitigs[wu].pre_trio1 != 0 || unitigs[wu].pre_trio2 != 0) return false;
                         return !u_adj[w].empty();
                     };
 
@@ -2425,19 +1588,6 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
         const auto& s = unitigs[ou >> 1].seq;
         return ((ou & 1) == 0) ? s : carina::revcomp(s);
     };
-    auto seq_pol = [&](int32_t x) -> int {
-        int c1 = unitigs[x].trio_c1, c2 = unitigs[x].trio_c2;
-        if (c1 >= 3 && c1 >= 4 * c2 + 1) return +1;
-        if (c2 >= 3 && c2 >= 4 * c1 + 1) return -1;
-        return 0;
-    };
-    auto is_hom_junction = [&](int32_t uid) -> bool {
-        const auto& U = unitigs[uid];
-        if (U.is_circular || U.duplicated || is_high_repeat(uid)) return false;
-        if ((double)U.mean_compat < 1.20 * local_1n(uid) || (double)U.mean_compat > 3.2 * est_1n_compat) return false;
-        int tot_c = U.trio_c1 + U.trio_c2;
-        return tot_c <= std::max(12, (int)(U.seq.size() / 2500));
-    };
 
     struct DipBub {
         int32_t ou, oa, ob, ow;
@@ -2472,14 +1622,17 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
                     int32_t oa = e0, ob = e1, oua = ov0, oub = ov1;
                     int32_t oaw = u_adj[e0][0].ovl_rle, obw = u_adj[e1][0].ovl_rle;
                     if (trio.active) {
+                        auto seq_pol = [&](int32_t x) -> int {
+                            int c1 = unitigs[x].trio_c1, c2 = unitigs[x].trio_c2;
+                            if (c1 >= 3 && c1 >= 4 * c2 + 1) return +1;
+                            if (c2 >= 3 && c2 >= 4 * c1 + 1) return -1;
+                            return 0;
+                        };
                         int pu = seq_pol(uid), pw = seq_pol(ut), p0 = seq_pol(u0), p1 = seq_pol(u1);
-                        bool one_sided_1n = ((pu != 0 && !is_likely_2n(uid)) || (pw != 0 && !is_likely_2n(ut)));
-                        int pref_p = (pu != 0 && pw != 0 && pu == pw) ? pu : ((pu != 0 && !is_likely_2n(uid)) ? pu : ((pw != 0 && !is_likely_2n(ut)) ? pw : 0));
-                        if ((pu != 0 && pu == pw && p0 != -pu && p1 != -pu) || (one_sided_1n && p0 * p1 >= 0) || (p0 != 0 && p0 == p1)) {
+                        if ((pu != 0 && pu == pw && p0 != -pu && p1 != -pu) || (p0 != 0 && p0 == p1)) {
                             is_dip = false;
-                            if (pref_p != 0 && p1 == pref_p && p0 != pref_p) { std::swap(oa, ob); std::swap(oua, oub); std::swap(oaw, obw); }
-                            else if (pref_p != 0 && p0 == pref_p && p1 != pref_p) { /* keep oa */ }
-                            else if (arm_weaker(u0, u1)) { std::swap(oa, ob); std::swap(oua, oub); std::swap(oaw, obw); }
+                            if (pu != 0 && p1 == pu && p0 != pu) { std::swap(oa, ob); std::swap(oua, oub); std::swap(oaw, obw); }
+                            else if (unitigs[u1].onodes.size() > unitigs[u0].onodes.size()) { std::swap(oa, ob); std::swap(oua, oub); std::swap(oaw, obw); }
                         } else {
                             int d0 = unitigs[u0].trio_c1 - unitigs[u0].trio_c2;
                             int d1 = unitigs[u1].trio_c1 - unitigs[u1].trio_c2;
@@ -2569,79 +1722,11 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
                 break;
             }
         }
-        // In Trio mode, attach unambiguous opposite-phase (PAT, MAT) terminal flank pairs at
-        // non-repeat homozygous endpoints of a linear diploid bubble chain (h1=PAT, h2=MAT).
-        if (trio.active && chain_dip && !chain_circ) {
-            auto flank_free = [&](int32_t fu) -> bool {
-                if (fu < 0 || !unitigs[fu].alive || unitigs[fu].is_circular) return false;
-                if (used_u[fu] || is_bub_arm[fu]) return false;
-                if (bub_from.count(2 * fu) || bub_from.count(2 * fu + 1)) return false;
-                if (is_bub_sink[2 * fu] || is_bub_sink[2 * fu + 1]) return false;
-                return true;
-            };
-            auto pick_dip_pair = [&](int32_t j_ou, int32_t& fp, int32_t& ovp, int32_t& fm, int32_t& ovm) -> bool {
-                int32_t ju = j_ou >> 1;
-                if (!is_hom_junction(ju) || u_adj[j_ou].size() != 2) return false;
-                int32_t e0 = u_adj[j_ou][0].to, o0 = u_adj[j_ou][0].ovl_rle;
-                int32_t e1 = u_adj[j_ou][1].to, o1 = u_adj[j_ou][1].ovl_rle;
-                int32_t u0 = e0 >> 1, u1 = e1 >> 1;
-                if (u0 == u1 || u0 == ju || u1 == ju) return false;
-                if (!flank_free(u0) || !flank_free(u1)) return false;
-                if (u_adj[e0 ^ 1].size() != 1 || u_adj[e1 ^ 1].size() != 1) return false;
-                int p0 = seq_pol(u0), p1 = seq_pol(u1);
-                if (p0 * p1 >= 0) return false;
-                if (p0 > 0) { fp = e0; ovp = o0; fm = e1; ovm = o1; }
-                else        { fp = e1; ovp = o1; fm = e0; ovm = o0; }
-                return true;
-            };
-            int32_t fp = -1, fm = -1, ovp = 0, ovm = 0;
-            if (pick_dip_pair(start_ou ^ 1, fp, ovp, fm, ovm)) {
-                used_u[fp >> 1] = 1;
-                used_u[fm >> 1] = 1;
-                std::string s1 = get_ou_seq(fp ^ 1);
-                stitch_base_pair(s1, h1, ovp);
-                h1 = std::move(s1);
-                std::string s2 = get_ou_seq(fm ^ 1);
-                stitch_base_pair(s2, h2, ovm);
-                h2 = std::move(s2);
-                d1 += unitigs[fp >> 1].mean_depth;
-                d2 += unitigs[fm >> 1].mean_depth;
-                n_nodes += (int)unitigs[fp >> 1].onodes.size();
-                ++cnt;
-                out.n_dip_bubbles_unzipped++;
-            }
-            if (pick_dip_pair(cur, fp, ovp, fm, ovm)) {
-                used_u[fp >> 1] = 1;
-                used_u[fm >> 1] = 1;
-                stitch_base_pair(h1, get_ou_seq(fp), ovp);
-                stitch_base_pair(h2, get_ou_seq(fm), ovm);
-                d1 += unitigs[fp >> 1].mean_depth;
-                d2 += unitigs[fm >> 1].mean_depth;
-                n_nodes += (int)unitigs[fp >> 1].onodes.size();
-                ++cnt;
-                out.n_dip_bubbles_unzipped++;
-            }
-        }
         if (chain_circ) {
             trim_circular_base_seq(h1, wovl1);
             if (chain_dip) trim_circular_base_seq(h2, wovl2);
         }
         if (h1.size() >= 250) {
-            uint8_t cl1_cached = 0;
-            bool have_cl1 = false;
-            if (chain_dip && h2.size() >= 250 && trio.active) {
-                uint8_t cl1 = trio.classify_seq(h1);
-                uint8_t cl2 = trio.classify_seq(h2);
-                if (cl1 != 0 && cl1 == cl2) {
-                    if (h2.size() > h1.size() || (h2.size() == h1.size() && d2 > d1)) {
-                        std::swap(h1, h2); std::swap(d1, d2);
-                    }
-                    chain_dip = false;
-                    cl1_cached = cl1; have_cl1 = true;
-                } else if (cl1 == 2 && cl2 == 1) {
-                    std::swap(h1, h2); std::swap(d1, d2);
-                }
-            }
             if (chain_dip && h2.size() >= 250) {
                 auto c1 = make_ctg(std::string(h1), chain_circ, d1 / cnt, 1, n_nodes);
                 auto c2 = make_ctg(std::string(h2), chain_circ, d2 / cnt, 1, n_nodes);
@@ -2651,7 +1736,7 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
                 out.all_contigs.push_back(c1);
                 out.all_contigs.push_back(c2);
             } else {
-                uint8_t clab = have_cl1 ? cl1_cached : (trio.active ? trio.classify_seq(h1) : 0);
+                uint8_t clab = trio.active ? trio.classify_seq(h1) : 0;
                 auto c1 = make_ctg(std::string(h1), chain_circ, d1 / cnt, (clab != 0) ? 1 : 2, n_nodes);
                 out.all_contigs.push_back(c1);
                 if (clab == 1) { out.hap1_contigs.push_back(c1); out.primary_contigs.push_back(c1); }
@@ -2815,10 +1900,31 @@ static inline ExtAssemblyOut ext_assemble_string_graph(
 // (e.g. (AT)_n with embedded TTT motifs) stay phase-locked rather than drifting in RLE space,
 // and affine gaps keep multi-token insertions contiguous for sparse InsObs consensus.
 struct PolGotohScratch {
-    std::vector<int32_t> m_dp, d_dp, i_dp;
+    static constexpr int32_t MIS = -8;
+    static constexpr int32_t GO = -10; // first gap base cost
+    static constexpr int32_t GE = -2;  // each additional gap base cost
+    std::vector<int32_t> rows, base, run;
     std::vector<uint8_t> bt; // bits [1:0]=M prev, [3:2]=D prev, [5:4]=I prev (0=M,1=D,2=I)
     std::vector<uint32_t> rev_ops;
 };
+
+// Matches and deletions of `n` neighbouring cells of one row; both depend on the row before only. Of equal
+// predecessors the order is M, D, I.
+static inline void pol_gotoh_row(
+    const int32_t* __restrict m0, const int32_t* __restrict d0, const int32_t* __restrict i0,
+    const int32_t* __restrict base, const int32_t* __restrict run, int32_t ca, int32_t ra, int n,
+    int32_t* __restrict m1, int32_t* __restrict d1, uint8_t* __restrict bt
+) {
+    for (int k = 0; k < n; ++k) {
+        const int32_t md = std::max(m0[k], d0[k]), diff = std::abs(ra - run[k]);
+        const int32_t pm = i0[k] > md ? 2 : (d0[k] > m0[k] ? 1 : 0);
+        m1[k] = std::max(md, i0[k]) + (base[k] == ca ? 4 - std::min(diff, 2) : PolGotohScratch::MIS);
+        const int32_t vm = m0[k + 1] + PolGotohScratch::GO, vd = d0[k + 1] + PolGotohScratch::GE, vi = i0[k + 1] + PolGotohScratch::GO, v = std::max(vm, vd);
+        const int32_t pd = vi > v ? 2 : (vd > vm ? 1 : 0);
+        d1[k] = std::max(v, vi);
+        bt[k] = (uint8_t)(pm | (pd << 2));
+    }
+}
 
 static inline bool pol_banded_gotoh_rl(
     const char* Ab, const uint16_t* Ar, int la,
@@ -2854,110 +1960,105 @@ static inline bool pol_banded_gotoh_rl(
             return true;
         }
     }
-    const int bw = std::max(extra_band, std::abs(la - lb) + ((std::max(la, lb) <= 24) ? 4 : 16));
-    if (la > 3500 || lb > 3500 || bw > 240) return false;
+    const int limit = std::max(extra_band, std::abs(la - lb) + ((std::max(la, lb) <= 24) ? 4 : 16));
+    if (la > 3500 || lb > 3500 || limit > 240) return false;
+
+    // Subtract the score from two points per consumed letter. Every
+    // aligned pair now has nonnegative cost, and a run of t gaps costs
+    // (2-GE)*t + (GE-GO). Slide the single gap of length |la-lb|
+    // through all positions to get the cost of a feasible alignment.
+    constexpr int step = 2 - PolGotohScratch::GE;
+    constexpr int open = PolGotohScratch::GE - PolGotohScratch::GO;
+    const int da = std::max(0, la - lb), db = std::max(0, lb - la);
+    const int gap = da + db, pairs = std::min(la, lb);
+    auto loss = [&](int i, int j) {
+        return Ab[i] == Bb[j] ? std::min(2, std::abs(int(Ar[i]) - int(Br[j])))
+                              : 4 - PolGotohScratch::MIS;
+    };
+    int tail = 0;
+    for (int i = 0; i < pairs; ++i) tail += loss(da + i, db + i);
+    int best_loss = tail, split = 0;
+    if (gap) {
+        for (int i = 0; i < pairs; ++i) {
+            tail += loss(i, i) - loss(da + i, db + i);
+            if (tail < best_loss) { best_loss = tail; split = i + 1; }
+        }
+    }
+    // Here every optimum has at most one gap. Earliest tied split is
+    // selected: tracing from the end, M precedes either gap state.
+    if (best_loss < (gap ? open : 2 * (open + step))) {
+        if (split) ext_append_cigar(cigar, 0, (uint32_t)split);
+        if (gap) ext_append_cigar(cigar, da ? 2 : 1, (uint32_t)gap);
+        if (pairs > split) ext_append_cigar(cigar, 0, (uint32_t)(pairs - split));
+        int mm = 0;
+        for (int i = 0; i < split; ++i) mm += Ab[i] != Bb[i];
+        for (int i = split; i < pairs; ++i) mm += Ab[da + i] != Bb[db + i];
+        n_indel += gap; n_sub += mm; n_match += pairs - mm;
+        return true;
+    }
+    // A detour p diagonals beyond the endpoints needs at least
+    // gap + 2*p gap letters in at least two runs. Include equality.
+    const int spare = best_loss - (gap ? open : 2 * open);
+    const int bw = std::min(limit, gap + spare / (2 * step));
 
     const int W = 2 * bw + 1;
     constexpr int32_t NEG = -100000000;
-    constexpr int32_t MIS = -8;
-    constexpr int32_t GO = -10; // first gap base cost
-    constexpr int32_t GE = -2;  // each additional gap base cost
     const size_t sz = (size_t)(la + 1) * (size_t)W;
-    if (gs.m_dp.size() < sz) {
-        gs.m_dp.resize(sz);
-        gs.d_dp.resize(sz);
-        gs.i_dp.resize(sz);
-        gs.bt.resize(sz);
-    }
+    if (gs.bt.size() < sz) gs.bt.resize(sz);
+    gs.rows.assign((size_t)(W + 2) * 6, NEG); // a sentinel before and behind each row
+    gs.base.resize((size_t)lb);
+    gs.run.resize((size_t)lb);
+    for (int j = 0; j < lb; ++j) { gs.base[(size_t)j] = Bb[j]; gs.run[(size_t)j] = Br[j]; }
 
-    auto idx = [&](int i, int j) -> int {
-        int d = j - i + bw;
-        return (d >= 0 && d < W) ? (i * W + d) : -1;
-    };
-
-    // Initialize only the i==0 and j==0 band borders (every interior cell in [jlo, jhi] is written once)
-    gs.m_dp[bw] = 0;
-    gs.d_dp[bw] = NEG;
-    gs.i_dp[bw] = NEG;
-    gs.bt[bw] = 0;
-    const int j0_max = std::min(lb, bw);
-    for (int j = 1; j <= j0_max; ++j) {
-        const int id = j + bw;
-        gs.m_dp[id] = NEG;
-        gs.d_dp[id] = NEG;
-        gs.i_dp[id] = GO + GE * (j - 1);
-        gs.bt[id] = (uint8_t)(((j == 1) ? 0u : 2u) << 4);
+    // Cell (i, j) lies at d = j - i + bw. A row depends on the one before and on itself only, so two are kept.
+    int32_t *m0 = gs.rows.data() + 1, *d0 = m0 + (W + 2), *i0 = d0 + (W + 2), *m1 = i0 + (W + 2), *d1 = m1 + (W + 2), *i1 = d1 + (W + 2);
+    m0[bw] = 0;
+    gs.bt[(size_t)bw] = 0;
+    for (int j = 1; j <= std::min(lb, bw); ++j) {
+        i0[j + bw] = PolGotohScratch::GO + PolGotohScratch::GE * (j - 1);
+        gs.bt[(size_t)(j + bw)] = (uint8_t)(((j == 1) ? 0u : 2u) << 4);
     }
-    const int i0_max = std::min(la, bw);
-    for (int i = 1; i <= i0_max; ++i) {
-        const int id = i * W + (bw - i);
-        gs.m_dp[id] = NEG;
-        gs.d_dp[id] = GO + GE * (i - 1);
-        gs.i_dp[id] = NEG;
-        gs.bt[id] = (uint8_t)(((i == 1) ? 0u : 1u) << 2);
-    }
-
     for (int i = 1; i <= la; ++i) {
-        const int jlo = std::max(1, i - bw);
-        const int jhi = std::min(lb, i + bw);
-        const char ca = Ab[i - 1];
-        const int ra = (int)Ar[i - 1];
-        const int row_off = i * W + bw - i;
-        const int prev_row = (i - 1) * W + bw - (i - 1);
-        for (int j = jlo; j <= jhi; ++j) {
-            const int id = row_off + j;
-            const int32_t sc = (ca == Bb[j - 1])
-                ? (4 - std::min(2, std::abs(ra - (int)Br[j - 1])))
-                : MIS;
-
-            const int idm = prev_row + (j - 1);
-            int32_t bm = gs.m_dp[idm];
-            uint8_t pm = 0;
-            if (gs.d_dp[idm] > bm) { bm = gs.d_dp[idm]; pm = 1; }
-            if (gs.i_dp[idm] > bm) { bm = gs.i_dp[idm]; pm = 2; }
-            gs.m_dp[id] = (bm > NEG / 2) ? (bm + sc) : NEG;
-
-            int32_t bd = NEG;
-            uint8_t pd = 0;
-            if (j - (i - 1) <= bw) {
-                const int idd = prev_row + j;
-                int32_t vm = (gs.m_dp[idd] > NEG / 2) ? (gs.m_dp[idd] + GO) : NEG;
-                int32_t vd = (gs.d_dp[idd] > NEG / 2) ? (gs.d_dp[idd] + GE) : NEG;
-                int32_t vi = (gs.i_dp[idd] > NEG / 2) ? (gs.i_dp[idd] + GO) : NEG;
-                bd = vm; pd = 0;
-                if (vd > bd) { bd = vd; pd = 1; }
-                if (vi > bd) { bd = vi; pd = 2; }
-            }
-            gs.d_dp[id] = bd;
-
-            int32_t bi = NEG;
-            uint8_t pi = 0;
-            if ((j - 1) - i >= -bw) {
-                const int idi = row_off + (j - 1);
-                int32_t vm = (gs.m_dp[idi] > NEG / 2) ? (gs.m_dp[idi] + GO) : NEG;
-                int32_t vi = (gs.i_dp[idi] > NEG / 2) ? (gs.i_dp[idi] + GE) : NEG;
-                int32_t vd = (gs.d_dp[idi] > NEG / 2) ? (gs.d_dp[idi] + GO) : NEG;
-                bi = vm; pi = 0;
-                if (vi > bi) { bi = vi; pi = 2; }
-                if (vd > bi) { bi = vd; pi = 1; }
-            }
-            gs.i_dp[id] = bi;
-            gs.bt[id] = (uint8_t)(pm | (pd << 2) | (pi << 4));
+        uint8_t* const bt = gs.bt.data() + (size_t)i * (size_t)W;
+        const int beg = std::max(1, i - bw) - i + bw, end = std::min(lb, i + bw) - i + bw + 1;
+        const int32_t* const bb = gs.base.data() + (i - bw - 1 + beg);
+        const int32_t* const br = gs.run.data() + (i - bw - 1 + beg);
+        const int32_t ca = Ab[i - 1], ra = Ar[i - 1];
+        if (i <= bw) { // column 0
+            m1[bw - i] = NEG;
+            d1[bw - i] = PolGotohScratch::GO + PolGotohScratch::GE * (i - 1);
+            i1[bw - i] = NEG;
+            bt[bw - i] = (uint8_t)(((i == 1) ? 0u : 1u) << 2);
         }
+        pol_gotoh_row(m0 + beg, d0 + beg, i0 + beg, bb, br, ca, ra, end - beg, m1 + beg, d1 + beg, bt + beg);
+        // Insertions run along the row. Of equal predecessors the order is M, I, D. No branches: they would be random.
+        int32_t ins = i1[beg - 1];
+        for (int d = beg; d < end; ++d) {
+            const int32_t vm = m1[d - 1], vd = d1[d - 1], opened = std::max(vm, vd) + PolGotohScratch::GO;
+            const uint32_t del = vd > vm;
+            ins += PolGotohScratch::GE;
+            const uint32_t more = ins + (int32_t)del > opened;
+            ins = std::max(ins, opened);
+            i1[d] = ins;
+            bt[d] = (uint8_t)(bt[d] | (more << 5) | ((del & ~more) << 4));
+        }
+        std::swap(m0, m1);
+        std::swap(d0, d1);
+        std::swap(i0, i1);
     }
 
-    const int fin = idx(la, lb);
-    if (fin < 0) return false;
-    int32_t best = gs.m_dp[fin];
+    const int fin = lb - la + bw;
+    if (fin < 0 || fin >= W) return false;
+    int32_t best = m0[fin];
     uint8_t st = 0;
-    if (gs.d_dp[fin] > best) { best = gs.d_dp[fin]; st = 1; }
-    if (gs.i_dp[fin] > best) { best = gs.i_dp[fin]; st = 2; }
+    if (d0[fin] > best) { best = d0[fin]; st = 1; }
+    if (i0[fin] > best) { best = i0[fin]; st = 2; }
     if (best < NEG / 2) return false;
 
     gs.rev_ops.clear();
     int i = la, j = lb;
     while (i > 0 || j > 0) {
-        const uint8_t b = gs.bt[idx(i, j)];
+        const uint8_t b = gs.bt[(size_t)i * (size_t)W + (size_t)(j - i + bw)];
         if (st == 0) {
             if (Ab[i - 1] == Bb[j - 1]) ++n_match; else ++n_sub;
             gs.rev_ops.push_back(0);
@@ -2991,18 +2092,23 @@ static inline bool pol_align_rle_pair(
     PolGotohScratch& gs
 ) {
     if (raw_anc.size() < 2) return false;
-    std::sort(raw_anc.begin(), raw_anc.end());
+    if (!std::is_sorted(raw_anc.begin(), raw_anc.end())) std::sort(raw_anc.begin(), raw_anc.end());
     raw_anc.erase(std::unique(raw_anc.begin(), raw_anc.end()), raw_anc.end());
     const int m = (int)raw_anc.size();
     if (m < 2) return false;
 
     sc.dp.assign((size_t)m, K_seed);
     sc.prev.assign((size_t)m, -1);
+    auto& prefix = sc.nw_dp;
+    prefix.resize((size_t)m);
     int best_i = 0;
     for (int i = 0; i < m; ++i) {
         const int ui = raw_anc[i].first, vi = raw_anc[i].second;
         const int look = std::max(0, i - 32);
         for (int j = i - 1; j >= look; --j) {
+            // A predecessor can add at most one seed. Ties keep the
+            // more recent anchor, so no earlier index can improve this.
+            if (sc.dp[i] - std::max(1, K_seed) >= prefix[j]) break;
             const int du = ui - raw_anc[j].first;
             const int dv = vi - raw_anc[j].second;
             if (du <= 0 || dv <= 0 || du > 3500 || dv > 3500) continue;
@@ -3013,6 +2119,7 @@ static inline bool pol_align_rle_pair(
             if (cand > sc.dp[i]) { sc.dp[i] = cand; sc.prev[i] = j; }
         }
         if (sc.dp[i] > sc.dp[best_i]) best_i = i;
+        prefix[i] = sc.dp[best_i];
     }
 
     sc.chain.clear();
@@ -3033,7 +2140,7 @@ static inline bool pol_align_rle_pair(
     int le_u = 0, le_v = 0;
     ext_xdrop_end(RU.bases.data(), sc.chain.front().first,
                   RV.bases.data(), sc.chain.front().second,
-                  true, le_u, le_v, sc.lcig, n_match, n_sub, n_indel, sc.nw_dp, sc.nw_bt);
+                  true, le_u, le_v, sc.lcig, n_match, n_sub, n_indel, sc.extension);
     out.u_beg = sc.chain.front().first - le_u;
     out.v_beg = sc.chain.front().second - le_v;
     for (uint32_t cop : sc.lcig) ext_append_cigar(out.cigar, cop & 3u, cop >> 2);
@@ -3085,7 +2192,7 @@ static inline bool pol_align_rle_pair(
     int re_u = 0, re_v = 0;
     ext_xdrop_end(RU.bases.data() + cur_u, Lu - cur_u,
                   RV.bases.data() + cur_v, Lv - cur_v,
-                  false, re_u, re_v, sc.rcig, n_match, n_sub, n_indel, sc.nw_dp, sc.nw_bt);
+                  false, re_u, re_v, sc.rcig, n_match, n_sub, n_indel, sc.extension);
     for (uint32_t cop : sc.rcig) ext_append_cigar(out.cigar, cop & 3u, cop >> 2);
     out.u_end = cur_u + re_u;
     out.v_end = cur_v + re_v;
@@ -3316,9 +2423,9 @@ static inline uint64_t ext_polish_contigs_stream(
                 const int tid = omp_get_thread_num();
                 carina::RLESeq R_fwd, R_rc;
                 std::vector<RleMin> mins;
-                struct CHit { uint32_t cid; uint8_t rc; uint16_t w; int32_t diag; int32_t cp; int32_t rp; };
+                struct CHit { uint32_t cid; uint8_t rc; int32_t diag; int32_t cp; int32_t rp; };
                 std::vector<CHit> chits;
-                struct CCand { uint64_t wsum; int nh; uint32_t cid; uint8_t rc; size_t beg, end; };
+                struct CCand { int nh; uint32_t cid; uint8_t rc; size_t beg, end; };
                 std::vector<CCand> ccands;
                 std::vector<std::pair<int32_t, int32_t>> anc;
                 AlnScratch sc;
@@ -3336,7 +2443,6 @@ static inline uint64_t ext_polish_contigs_stream(
                     for (const auto& m : mins) {
                         const auto* ke = cidx.find_span(m.key);
                         if (!ke) continue;
-                        const uint16_t kw = (uint16_t)std::max<uint64_t>(1ULL, 2048ULL / std::max<uint64_t>(2ULL, (uint64_t)ke->raw_occ));
                         for (uint32_t j = 0; j < ke->len; ++j) {
                             uint64_t val = cidx.postings[ke->beg + j];
                             uint32_t cid = ShardedRleIndex::unpack_rid(val);
@@ -3344,7 +2450,7 @@ static inline uint64_t ext_polish_contigs_stream(
                             uint8_t rc = (m.ori != cori) ? 1u : 0u;
                             int32_t cp = (int32_t)ShardedRleIndex::unpack_pos(val);
                             int32_t rp = rc ? (Lr - (int32_t)m.pos - sp.K) : (int32_t)m.pos;
-                            chits.push_back({cid, rc, kw, cp - rp, cp, rp});
+                            chits.push_back({cid, rc, cp - rp, cp, rp});
                         }
                     }
                     if (chits.empty()) continue;
@@ -3359,18 +2465,13 @@ static inline uint64_t ext_polish_contigs_stream(
                     const int32_t max_dg = std::max<int32_t>(1500, (int32_t)(0.12 * Lr));
                     for (size_t i = 0; i < chits.size(); ) {
                         size_t j = i + 1;
-                        uint64_t ws = chits[i].w;
                         while (j < chits.size() && chits[j].cid == chits[i].cid && chits[j].rc == chits[i].rc &&
-                               chits[j].diag - chits[j - 1].diag <= max_dg) {
-                            ws += chits[j].w;
-                            ++j;
-                        }
-                        if (j - i >= 4) ccands.push_back({ws, (int)(j - i), chits[i].cid, chits[i].rc, i, j});
+                               chits[j].diag - chits[j - 1].diag <= max_dg) ++j;
+                        if (j - i >= 4) ccands.push_back({(int)(j - i), chits[i].cid, chits[i].rc, i, j});
                         i = j;
                     }
                     if (ccands.empty()) continue;
                     std::sort(ccands.begin(), ccands.end(), [](const CCand& a, const CCand& b) {
-                        if (a.wsum != b.wsum) return a.wsum > b.wsum;
                         if (a.nh != b.nh) return a.nh > b.nh;
                         if (a.cid != b.cid) return a.cid < b.cid;
                         if (a.rc != b.rc) return a.rc < b.rc;
@@ -3403,15 +2504,7 @@ static inline uint64_t ext_polish_contigs_stream(
                         anc.clear();
                         for (size_t p = cc.beg; p < cc.end; ++p) anc.emplace_back(chits[p].cp, chits[p].rp);
                         FastAln aln;
-                        if (!pol_align_rle_pair(c_rle[cc.cid], RR, anc, sp.K, 300, std::max(0.015, emp_eps_rle * 5.0), aln, sc, gs)) continue;
-                        {
-                            const int Lc_r = (int)c_rle[cc.cid].bases.size();
-                            const int Lr_r = (int)RR.bases.size();
-                            const int aln_l = aln.n_match + aln.n_sub + aln.n_indel;
-                            const int max_oh = std::max(80, std::min(250, aln_l / 10));
-                            if (std::min(aln.u_beg, aln.v_beg) > max_oh ||
-                                std::min(Lc_r - aln.u_end, Lr_r - aln.v_end) > max_oh) continue;
-                        }
+                        if (!pol_align_rle_pair(c_rle[cc.cid], RR, anc, sp.K, 300, std::max(0.025, emp_eps_rle * 4.0), aln, sc, gs)) continue;
 
                         double ll = score_aln_ll(c_rle[cc.cid], RR, aln);
                         if (contig_hap && r_thap != 0 && cc.cid < contig_hap->size()) {

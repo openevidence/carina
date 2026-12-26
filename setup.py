@@ -25,16 +25,24 @@ class BuildCarinaCore(_build_py):
         cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
         if not cxx:
             raise RuntimeError("A C++20 compiler (g++ or clang++) is required to build carina-asm wheels.")
-        cmd = [cxx, "-O3", "-std=c++20", f"-I{inc_dir}"]
+        cmd = [cxx, "-O3", "-std=c++20", "-ffp-contract=off", f"-I{inc_dir}"]
         if sys.platform.startswith("linux"):
             cmd.extend(["-fPIE", "-pie"])
         if platform.system() != "Darwin":
-            cmd.append("-fopenmp")
+            omp_probe = subprocess.run(
+                [cxx, "-x", "c++", "-std=c++20", "-fopenmp", "-", "-o", os.devnull],
+                input="#include <omp.h>\nint main() { return omp_get_max_threads() < 1; }\n",
+                capture_output=True,
+                text=True,
+            )
+            cmd.append("-fopenmp" if omp_probe.returncode == 0 else "-Wno-unknown-pragmas")
         else:
             for prefix in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
                 if os.path.isdir(prefix):
                     cmd.extend(["-Xpreprocessor", "-fopenmp", f"-I{prefix}/include", f"-L{prefix}/lib", "-lomp"])
                     break
+            else:
+                cmd.append("-Wno-unknown-pragmas")
         if os.environ.get("CIBUILDWHEEL") != "1":
             seen_p: set[Path] = set()
             for cand in (

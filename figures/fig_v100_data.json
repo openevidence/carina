@@ -1,0 +1,342 @@
+{
+ "carina_version": "1.0.0",
+ "previous_version": "0.8.0",
+ "hifiasm_version": "0.25.0",
+ "whole_genome": {
+  "cpus": 32,
+  "coverage": 36,
+  "genome_gb": 3.1,
+  "release_build": false,
+  "carina_parents": {
+   "hours": 2.019,
+   "memory_gib": 64.94,
+   "base_quality_h1": 59.868,
+   "switch_pct_h1": 0.076,
+   "hamming_pct_h1": 0.1114,
+   "base_quality_h2": 60.257,
+   "switch_pct_h2": 0.0484,
+   "hamming_pct_h2": 0.1421,
+   "relocations": 13,
+   "splits": 4,
+   "large_indels": 1,
+   "nga50_mb_h1": 53.1883,
+   "nga50_mb_h2": 58.8215,
+   "primary_nga50_mb": 78.8147,
+   "primary_n50_mb": 89.9456,
+   "coverage_pct": 99.2841
+  },
+  "carina_hifi_only": {
+   "hours": 1.808,
+   "memory_gib": 66.208,
+   "base_quality_h1": 60.062,
+   "switch_pct_h1": 0.1672,
+   "hamming_pct_h1": 20.3394,
+   "base_quality_h2": 60.186,
+   "switch_pct_h2": 0.1475,
+   "hamming_pct_h2": 18.1425,
+   "relocations": 34,
+   "splits": 5,
+   "large_indels": 9,
+   "nga50_mb_closer_parent": 57.8715,
+   "coverage_pct": 90.3415
+  },
+  "hifiasm_parents": {
+   "hours": 8.62,
+   "memory_gib": 117.995,
+   "base_quality_h1": 57.967,
+   "switch_pct_h1": 0.2781,
+   "hamming_pct_h1": 0.1858,
+   "nga50_mb_h1": 61.7836,
+   "base_quality_h2": 58.146,
+   "switch_pct_h2": 0.1766,
+   "hamming_pct_h2": 0.1194,
+   "nga50_mb_h2": 69.4623,
+   "relocations": 31,
+   "splits": 12,
+   "large_indels": 12
+  }
+ },
+ "chromosomes": [
+  {
+   "tool": "carina",
+   "chrom": "chr20",
+   "extra": "hifi",
+   "cpus": 16,
+   "release_build": true,
+   "hamming_within_contigs_pct": 26.268,
+   "hamming_whole_chromosome_pct": 26.268,
+   "switch_pct": 0.2868,
+   "memory_gib": 2.3329,
+   "minutes": 4.0515,
+   "nga50_mb": 25.8456,
+   "coverage_pct": 99.862,
+   "large_structural_errors": 0
+  },
+  {
+   "tool": "carina",
+   "chrom": "chr20",
+   "extra": "hic",
+   "cpus": 16,
+   "release_build": true,
+   "hamming_within_contigs_pct": 0.215,
+   "hamming_whole_chromosome_pct": 0.215,
+   "switch_pct": 0.2196,
+   "memory_gib": 2.3222,
+   "minutes": 4.2128,
+   "nga50_mb": 25.8456,
+   "coverage_pct": 99.863,
+   "large_structural_errors": 0
+  },
+  {
+   "tool": "hifiasm",
+   "chrom": "chr20",
+   "extra": "hic",
+   "cpus": 16,
+   "hamming_within_contigs_pct": 0.3852,
+   "hamming_whole_chromosome_pct": null,
+   "switch_pct": 0.4788,
+   "memory_gib": 17.25,
+   "minutes": 7.265,
+   "nga50_mb": 25.21,
+   "coverage_pct": 99.741,
+   "large_structural_errors": 3
+  },
+  {
+   "tool": "carina",
+   "chrom": "chr20",
+   "extra": "trio",
+   "cpus": 16,
+   "release_build": true,
+   "hamming_within_contigs_pct": 0.0845,
+   "hamming_whole_chromosome_pct": 0.0845,
+   "switch_pct": 0.134,
+   "memory_gib": 3.3939,
+   "minutes": 6.7728,
+   "nga50_mb": 24.0585,
+   "coverage_pct": 99.88,
+   "large_structural_errors": 0
+  },
+  {
+   "tool": "carina",
+   "chrom": "chr1",
+   "extra": "hic",
+   "cpus": 16,
+   "release_build": false,
+   "hamming_within_contigs_pct": 0.258,
+   "hamming_whole_chromosome_pct": 0.6203,
+   "switch_pct": 0.2101,
+   "memory_gib": 6.762,
+   "minutes": 16.3942,
+   "nga50_mb": 70.4367,
+   "coverage_pct": 99.983,
+   "large_structural_errors": 0
+  },
+  {
+   "tool": "carina",
+   "chrom": "chr1",
+   "extra": "trio",
+   "cpus": 16,
+   "release_build": false,
+   "hamming_within_contigs_pct": 0.0884,
+   "hamming_whole_chromosome_pct": 0.0891,
+   "switch_pct": 0.1374,
+   "memory_gib": 7.362,
+   "minutes": 18.5477,
+   "nga50_mb": 66.6026,
+   "coverage_pct": 99.987,
+   "large_structural_errors": 0
+  }
+ ],
+ "breadth": [
+  {
+   "species": "C. difficile",
+   "group": "Bacteria",
+   "reads": "HiFi",
+   "cpus": 8,
+   "release_build": true,
+   "contigs": 1,
+   "n50_mb": 4.21952,
+   "base_quality": "no errors found",
+   "memory_gib": 1.2534,
+   "seconds": 72.53,
+   "closed_circles": 1,
+   "base_quality_release_build": true
+  },
+  {
+   "species": "K. pneumoniae",
+   "group": "Bacteria",
+   "reads": "HiFi",
+   "cpus": 8,
+   "release_build": true,
+   "contigs": 3,
+   "n50_mb": 5.40232,
+   "base_quality": "no errors found",
+   "memory_gib": 1.4815,
+   "seconds": 113.46,
+   "closed_circles": 3,
+   "previous": {
+    "contigs": 15,
+    "n50_mb": 5.41419,
+    "base_quality": 55.319,
+    "memory_gib": 12.1936,
+    "seconds": 952.94
+   },
+   "base_quality_release_build": true
+  },
+  {
+   "species": "E. coli CFT073",
+   "group": "Bacteria",
+   "reads": "Nanopore",
+   "cpus": 8,
+   "release_build": true,
+   "contigs": 18,
+   "n50_mb": 4.27,
+   "base_quality": 42.238,
+   "memory_gib": 0.7896,
+   "seconds": 69.07,
+   "previous": {
+    "contigs": 38,
+    "n50_mb": 5.22823,
+    "base_quality": 35.555,
+    "memory_gib": 5.0754,
+    "seconds": 376.73
+   },
+   "base_quality_release_build": true
+  },
+  {
+   "species": "P. aeruginosa",
+   "group": "Bacteria",
+   "reads": "HiFi",
+   "cpus": 8,
+   "release_build": true,
+   "contigs": 13,
+   "n50_mb": 6.71063,
+   "base_quality": "no errors found",
+   "memory_gib": 0.912,
+   "seconds": 61.03,
+   "base_quality_release_build": true
+  },
+  {
+   "species": "S. pombe",
+   "group": "Yeast",
+   "reads": "HiFi",
+   "cpus": 8,
+   "release_build": true,
+   "contigs": 14,
+   "n50_mb": 4.77856,
+   "base_quality": 63.52,
+   "memory_gib": 0.4253,
+   "seconds": 35.39,
+   "base_quality_release_build": true
+  },
+  {
+   "species": "C. elegans",
+   "group": "Worm",
+   "reads": "HiFi",
+   "cpus": 16,
+   "release_build": false,
+   "contigs": 43,
+   "n50_mb": 5.01014,
+   "base_quality": 58.285,
+   "memory_gib": 6.006,
+   "seconds": 399.78,
+   "base_quality_release_build": true
+  },
+  {
+   "species": "D. melanogaster",
+   "group": "Fly",
+   "reads": "HiFi",
+   "cpus": 16,
+   "release_build": false,
+   "contigs": 584,
+   "n50_mb": 23.2189,
+   "base_quality": 32.812,
+   "memory_gib": 5.982,
+   "seconds": 743.91,
+   "base_quality_release_build": true
+  },
+  {
+   "species": "A. thaliana",
+   "group": "Plant",
+   "reads": "HiFi",
+   "cpus": 16,
+   "release_build": false,
+   "contigs": 135,
+   "n50_mb": 22.1427,
+   "base_quality": 38.065,
+   "memory_gib": 5.722,
+   "seconds": 582.96,
+   "previous_crashed": true,
+   "base_quality_release_build": true
+  },
+  {
+   "species": "MHC region",
+   "group": "Human",
+   "reads": "HiFi",
+   "cpus": 16,
+   "release_build": false,
+   "contigs": 1,
+   "n50_mb": 4.95376,
+   "base_quality": 57.696,
+   "memory_gib": 0.466,
+   "seconds": 18.15,
+   "haplotypes": 2,
+   "base_quality_release_build": true
+  }
+ ],
+ "nulls": {
+  "release_build": true,
+  "hic_release_build": false,
+  "random_dna": [
+   {
+    "bases": 10000,
+    "false_contigs": 0
+   },
+   {
+    "bases": 50000,
+    "false_contigs": 0
+   },
+   {
+    "bases": 200000,
+    "false_contigs": 0
+   },
+   {
+    "bases": 500000,
+    "false_contigs": 0
+   },
+   {
+    "bases": 5000000,
+    "false_contigs": 0
+   }
+  ],
+  "uneven_depth": {
+   "chromosome_x": 30,
+   "plasmid_x": 500
+  },
+  "same_output": {
+   "reads_shuffled": 0,
+   "all_reads_reverse_complemented": 0,
+   "parents_swapped": 0,
+   "hic_mates_swapped": 0,
+   "run_repeated": 0
+  },
+  "half_reads_reverse_complemented_length_change_pct": 0.0405,
+  "half_reads_reverse_complemented_same_n50": true,
+  "uneven_depth_false_contigs": 0,
+  "shuffled_hic_chr20_equals_no_hic": true,
+  "hic": {
+   "random_contacts": {
+    "false": 6,
+    "trials": 47500
+   },
+   "signal_leaking": {
+    "false": 0,
+    "trials": 12000
+   },
+   "contacts_against_reads": {
+    "false": 0,
+    "trials": 576
+   }
+  }
+ }
+}

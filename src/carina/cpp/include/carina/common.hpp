@@ -204,17 +204,22 @@ static inline int booth_min_rotation(const std::string& s) {
     return k;
 }
 
-static inline std::string canonicalize_contig(const std::string& s, bool is_circular) {
+static inline std::string canonicalize_contig(const std::string& s, bool is_circular, bool* flipped = nullptr) {
+    if (flipped) *flipped = false;
     if (s.empty()) return s;
     std::string rc = revcomp(s);
     if (!is_circular) {
-        return (s <= rc) ? s : rc;
+        const bool rev = !(s <= rc);
+        if (flipped) *flipped = rev;
+        return rev ? rc : s;
     }
     int r1 = booth_min_rotation(s);
     std::string rot1 = s.substr(r1) + s.substr(0, r1);
     int r2 = booth_min_rotation(rc);
     std::string rot2 = rc.substr(r2) + rc.substr(0, r2);
-    return (rot1 <= rot2) ? rot1 : rot2;
+    const bool rev = !(rot1 <= rot2);
+    if (flipped) *flipped = rev;
+    return rev ? rot2 : rot1;
 }
 
 struct RawRead {
@@ -781,7 +786,21 @@ static inline int extract_lchil_from_cigar(
     for (uint32_t cop : cigar) {
         uint32_t op = cop & 3u, len = cop >> 2;
         if (op == 0) {
+            // No open bubble: equal tokens with equal runs have no event.
+            // Even a shift across the front boundary requires a difference
+            // in *both* run lengths. Advance the match count, never an anchor.
+            constexpr int block = 16; // one 16-byte base vector
             for (uint32_t k = 0; k < len; ++k) {
+                if (!in_bub && len - k >= block && cu >= 0 && cv >= 0 &&
+                    cu <= Lu - block && cv <= Lv - block &&
+                    std::memcmp(RU.bases.data() + cu, RV.bases.data() + cv, block) == 0 &&
+                    std::memcmp(RU.runs.data() + cu, RV.runs.data() + cv, block * sizeof(uint16_t)) == 0) {
+                    cu += block;
+                    cv += block;
+                    k += block - 1;
+                    match_run += block;
+                    continue;
+                }
                 if (cu >= 0 && cu < Lu && cv >= 0 && cv < Lv && RU.bases[cu] == RV.bases[cv]) {
                     if (in_bub) {
                         int max_r = 1;

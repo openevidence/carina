@@ -2,6 +2,16 @@
 
 All notable changes to CARINA. Numbers come from the README and release notes of each version.
 
+## v1.0.0 (2026-12-25)
+
+### Major Highlights
+- **Unified single-binary, zero-switch genome assembly engine:** One default command automatically routes paired-end Illumina short reads, high-accuracy PacBio HiFi and R10.4.1 ONT reads, noisy ONT reads, and mixed short+long hybrid inputs without technology flags or genome-size switches.
+- **Full 3.1-Gb human HG002 diploid WGS:** 2.02 h and 64.9 GiB RAM for real HG003/HG004 parental Trio (4.27x faster and 1.82x lower RAM than hifiasm, exact T2T reference QV 59.9 / 60.3, 3.66x lower switch error, 2.4x to 12x fewer structural errors); 1.81 h and 66.2 GiB for HiFi-only with both haplotypes above QV 60.
+- **Real Arima Hi-C chromosome phasing (zero parents):** 0.215% Hamming error on chr20 (2.32 GiB RAM at 16 CPUs = 7.4x less than hifiasm + Hi-C, 0/0/0 structural errors) and 0.258% local / 0.620% pooled Hamming error on 248-Mb chr1 (70.44 Mb NGA50, 99.98% coverage, QV 61.3, 6.76 GiB RAM).
+- **4.98-Gb *Arabidopsis thaliana* default CLI fixed:** Runs cleanly with zero flags (135 primary contigs, 6 circular, N50 22.14 Mb, NGA50 7.81 Mb, 99.74% coverage, yak QV 38.1, 4.92 GiB RAM), eliminating the v0.8.0 default-mode crash.
+- **Large microbial & eukaryotic speed and memory leaps:** *K. pneumoniae* HiFi drops 8.2x in peak RAM (12.19 to 1.48 GiB), runs 8.4x faster (953 to 113 s), closes into 3 circular contigs (down from 15), and reaches zero k-mer errors (yak QV Inf vs 55.3); *E. coli* CFT073 R10.4.1 ONT raises alignment-broken NGA50 26% (1.37 to 1.72 Mb), cuts misassemblies 2.3x (21 to 9), mismatches 2.2x (34.1 to 15.5 per 100 kb), and indels 7.3x (49.6 to 6.8 per 100 kb), gains +6.7 adjusted QV (35.6 to 42.2, raw QV 55.7), runs 5.5x faster (377 to 69 s), and uses 6.4x less RAM (5.08 to 0.79 GiB; raw N50 5.23 to 4.27 Mb). Relative to v0.8.0's human table, WGS Trio hap 2 Hamming moved from 0.082% (target-derived k-mers) to 0.142% (independent HG003/HG004 parental reads), and chr20 HiFi-only Hamming moved from 0.90% / 1.49% on 0.31-Mb unitigs to 26.3% on 25.85-Mb contigs (cut to 0.215% with Hi-C).
+- **Zero-regression parity & safety:** Preserves bit-exact v0.8.0 parity on Illumina paired-end, hybrid, and noisy ONT benchmarks, preserves bounded BAM header parsing, in-memory safety guards, UL+Hi-C ordering fixes, and `-ffp-contract=off` cross-platform determinism across Linux and macOS.
+
 ## v0.8.0 (2026-12-24)
 
 - **Large ONT, hybrid, and ultra-deep-coverage gains (in-memory engine, zero new tuning knobs; all RAM in true GiB = peak_rss_mb / 1024):**

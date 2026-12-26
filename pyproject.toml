@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "carina-asm"
-version = "0.8.0"
+version = "1.0.0"
 description = "Zero-tuning, haplotype-resolved de novo genome assembler unifying short, HiFi, and ONT reads"
 readme = "README.md"
 license = "MIT"
@@ -47,7 +47,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-carina = ["cpp/include/carina/*.hpp", "cpp/src/*.cpp"]
+carina = ["cpp/include/carina/*.hpp", "cpp/include/carina/v10/*.hpp", "cpp/src/*.cpp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

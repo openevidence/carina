@@ -34,10 +34,48 @@ class AssemblyResult:
     hap2_fasta_path: Path | None = None
     primary_fasta_path: Path | None = None
     trio_mode: str = "proband_only"
+    unphased_joins_path: Path | None = None
 
 
 def _pkg_dir() -> Path:
     return Path(__file__).resolve().parent
+
+
+def _supports_openmp(cxx: str) -> bool:
+    """Return True if the selected C++20 compiler links OpenMP cleanly."""
+    proc = subprocess.run(
+        [cxx, "-x", "c++", "-std=c++20", "-fopenmp", "-", "-o", os.devnull],
+        input="#include <omp.h>\nint main() { return omp_get_max_threads() < 1; }\n",
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
+
+
+def _normalize_input_paths(
+    value: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None,
+    label: str,
+) -> list[str]:
+    """Normalize an optional single path, comma-separated string, or sequence of paths."""
+    if value is None:
+        return []
+    raw_items = [value] if isinstance(value, (str, os.PathLike)) else list(value)
+    if not raw_items:
+        raise ValueError(f"No {label} files provided")
+    parts: list[str] = []
+    for item in raw_items:
+        s = str(item)
+        if not s.strip():
+            raise ValueError(f"Empty {label} file path provided")
+        for tok in s.split(","):
+            t = tok.strip()
+            if not t:
+                raise ValueError(f"Empty {label} file path in comma-separated list: {s}")
+            parts.append(t)
+    for rp in parts:
+        if not Path(rp).is_file():
+            raise FileNotFoundError(f"{label} file not found: {rp}")
+    return parts
 
 
 def find_or_build_core(force_rebuild: bool = False) -> Path:
@@ -67,9 +105,12 @@ def find_or_build_core(force_rebuild: bool = False) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = target.with_suffix(f".{os.getpid()}.tmp")
 
-    cmd = [cxx, "-O3", "-std=c++20", f"-I{inc_dir}"]
+    cmd = [cxx, "-O3", "-std=c++20", "-ffp-contract=off", f"-I{inc_dir}"]
     if platform.system() != "Darwin":
-        cmd.append("-fopenmp")
+        if _supports_openmp(cxx):
+            cmd.append("-fopenmp")
+        else:
+            cmd.append("-Wno-unknown-pragmas")
     else:
         omp_added = False
         for omp_prefix in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
@@ -137,10 +178,14 @@ class CarinaAssembler:
         out_hap2: str | os.PathLike[str] | None = None,
         hap1_yak: str | os.PathLike[str] | None = None,
         hap2_yak: str | os.PathLike[str] | None = None,
+        ul: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
+        hic1: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
+        hic2: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
         tmp_dir: str | os.PathLike[str] | None = None,
         external_mem: bool = False,
         out_gfa: str | os.PathLike[str] | None = None,
         out_stats: str | os.PathLike[str] | None = None,
+        out_unphased_joins: str | os.PathLike[str] | None = None,
     ) -> AssemblyResult:
         """Assemble raw FASTQ/FASTA/uBAM reads into phased contigs."""
         raw_items = [reads] if isinstance(reads, (str, os.PathLike)) else list(reads)
@@ -162,6 +207,15 @@ class CarinaAssembler:
             raise FileNotFoundError(f"Paternal read file not found: {pat_p}")
         if (hap1_yak is None) != (hap2_yak is None):
             raise ValueError("Both hap1_yak and hap2_yak must be provided together for Trio .yak mode")
+        ul_parts = _normalize_input_paths(ul, "ONT-UL")
+        if (hic1 is None) != (hic2 is None):
+            raise ValueError("Both hic1 and hic2 must be provided together for Hi-C phasing")
+        hic1_parts = _normalize_input_paths(hic1, "Hi-C R1")
+        hic2_parts = _normalize_input_paths(hic2, "Hi-C R2")
+        if len(hic1_parts) != len(hic2_parts):
+            raise ValueError(
+                f"hic1 and hic2 must list the same number of paired files ({len(hic1_parts)} vs {len(hic2_parts)})"
+            )
 
         out_fa = Path(out_fasta)
         out_fa.parent.mkdir(parents=True, exist_ok=True)
@@ -177,6 +231,9 @@ class CarinaAssembler:
         gfa_p = Path(out_gfa) if out_gfa is not None else None
         if gfa_p is not None:
             gfa_p.parent.mkdir(parents=True, exist_ok=True)
+        joins_p = Path(out_unphased_joins) if out_unphased_joins is not None else None
+        if joins_p is not None:
+            joins_p.parent.mkdir(parents=True, exist_ok=True)
 
         cleanup_stats = False
         if out_stats is not None:
@@ -213,12 +270,20 @@ class CarinaAssembler:
             cmd += ["--out-hap2", str(h2_p)]
         if hap1_yak is not None and hap2_yak is not None:
             cmd += ["--hap1-yak", str(hap1_yak), "--hap2-yak", str(hap2_yak)]
+        for up in ul_parts:
+            cmd += ["--ul", up]
+        for h1p in hic1_parts:
+            cmd += ["--h1", h1p]
+        for h2p in hic2_parts:
+            cmd += ["--h2", h2p]
         if tmp_dir is not None:
             cmd += ["--tmp-dir", str(tmp_dir)]
         if external_mem:
             cmd += ["--external-mem"]
         if gfa_p is not None:
             cmd += ["--gfa", str(gfa_p)]
+        if joins_p is not None:
+            cmd += ["--unphased-joins", str(joins_p)]
 
         t0 = time.perf_counter()
         proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -252,6 +317,7 @@ class CarinaAssembler:
             hap1_fasta_path=h1_p,
             hap2_fasta_path=h2_p,
             primary_fasta_path=pri_p,
+            unphased_joins_path=joins_p,
             trio_mode=("full_trio" if stats.get("trio_mode") is True else ("proband_only" if stats.get("trio_mode") is False else str(stats.get("trio_mode", "full_trio" if hap1_yak is not None else "proband_only")))),
         )
 
@@ -268,10 +334,14 @@ def assemble(
     out_hap2: str | os.PathLike[str] | None = None,
     hap1_yak: str | os.PathLike[str] | None = None,
     hap2_yak: str | os.PathLike[str] | None = None,
+    ul: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
+    hic1: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
+    hic2: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
     tmp_dir: str | os.PathLike[str] | None = None,
     external_mem: bool = False,
     out_gfa: str | os.PathLike[str] | None = None,
     out_stats: str | os.PathLike[str] | None = None,
+    out_unphased_joins: str | os.PathLike[str] | None = None,
     threads: int | None = None,
 ) -> AssemblyResult:
     """One-call convenience wrapper for CARINA zero-tuning de novo & trio assembly."""
@@ -286,8 +356,12 @@ def assemble(
         out_hap2=out_hap2,
         hap1_yak=hap1_yak,
         hap2_yak=hap2_yak,
+        ul=ul,
+        hic1=hic1,
+        hic2=hic2,
         tmp_dir=tmp_dir,
         external_mem=external_mem,
         out_gfa=out_gfa,
         out_stats=out_stats,
+        out_unphased_joins=out_unphased_joins,
     )
