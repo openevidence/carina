@@ -502,7 +502,7 @@ int main(int argc, char** argv) {
         }
 
         // Canonical Poisson thinning for ultra-deep (>224x) libraries, then clone raw 2-bit backing file for EC working store.
-        if (!carina::v10::maybe_poisson_thin_raw_store(raw_store, tmp_dir + "/raw_reads.2bit", tmp_dir + "/raw_thinned.2bit", ext_spec.modal_cov, (double)ext_spec.solid_q25_cov)) {
+        if (!carina::v10::maybe_poisson_thin_raw_store(raw_store, tmp_dir + "/raw_reads.2bit", tmp_dir + "/raw_thinned.2bit", (double)ext_spec.modal_cov, &ext_spec.read_med_cov, (double)ext_spec.solid_q75_cov)) {
             raw_store.close_mapping();
             cleanup_tmp();
             return 2;

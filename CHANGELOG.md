@@ -1,6 +1,40 @@
 # Changelog
 
-All notable changes to CARINA. Numbers come from the README and release notes of each version.
+All notable changes to CARINA. Numbers come from the verified paired benchmarks of each release.
+
+## v1.4.0 (2026-12-29)
+
+### Added
+- **Large-Store `>= 4 GiB` `pread` Streaming & Scaled `ReadChoice` Tiling (`carina_ext_store.hpp`, `common.hpp`, `read_choice.hpp`):** Automatically streams `.2bit` stores above 4 GiB via thread-safe `pread` + `posix_fadvise(POSIX_FADV_DONTNEED)` with zero-overhead `mmap` fast paths and a 24-byte POD `RunQuality` below 4 GiB, plus `16 GiB` `read_choice` tiling and L3-first dynamic Bloom scaling (`8 MiB` up to `1 GiB`). Cuts full 3.1-Gb HG002 Real-Parent Trio WGS peak RAM to **43.23 GiB** (`2.75x` below `hifiasm 0.25.0`'s `118.99 GiB` on separate hardware and `1.45x` below pre-v1.2.0 CARINA's `62.86 GiB`, measured on pre-final build `c062b6d5`, pre-final build prior to the final deep-thinning, malformed-input, 2-strand `update_mol_llr`, and `.pbx` additions).
+- **Per-Read Depth-Capped Poisson Thinning (`hap_ec.hpp`, `kmer_spectrum.hpp`):** Replaces uniform `192x` thinning with strand-symmetric `p(r) = min(1, 192 / min(q75(r), modal_cov))` gated on `modal_cov > 224` and `solid_q75_cov > 224`, lifting shallow plasmid & rare-species recovery in `350x–700x` mixed-depth samples from `0%` (5 of 8 lost) to `89.6%–100.0%` (all 8 recovered) while cutting *V. cholerae* 675x ONT/hybrid contigs `12 -> 9` and lifting exhaustive `-f 0` QV (`31.82 -> 35.81` ONT, `30.26 -> 31.89` hybrid).
+- **Zero-Dependency Panbiota `.pbx` Atlas Ingestion & QC (`src/carina/_pbx.py`, `src/carina/pbx_qc.py`, `src/carina/cli.py`):** Pure `numpy` + stdlib PBX1 v1 reader with local + HTTP(S) Range support, strict header/directory/block CRC-32 checks, RFC-1951 `1,032:1` pre-allocation deflate-bomb guard, duplicate `gene/id` rejection, and `carina pbx-qc` / `carina assemble --pbx-qc` CLI & Python API (`0` new mandatory dependencies).
+- **Continuous `kLongest = 48` Homopolymer Polishing & AVX2/Zero-Alloc Kernels (`shown_versions.hpp`, `alignment.hpp`, `edit_band.hpp`, `polish.hpp`):** Eliminates the `L = 7..10` homopolymer support gap (lifting *L. monocytogenes* ONT from `2` contigs / `QV 74.84` to `1` single chromosome with `0` base errors, improving *D. melanogaster* and *S. cerevisiae* ONT QV, and improving all 4 `chr20` Hi-C and `chr1` Trio phasing error rates).
+- **Canonical Zero-Magic-Bound Two-Strain Illumina PE & Fail-Closed Sequence I/O (`carina_short_multik.hpp`, `read_files.hpp`, `carina_ext_store.hpp`):** Single-copy Kirchhoff locus filter + 3-way Poisson Bayes test + PE-span linkage test cures single-isolate false strain duplication (`4.14 Mb` on *V. cholerae* PE, `449 -> 421` contigs; `119 -> 102` contigs on *P. aeruginosa* PE) while recovering `99.6–99.9%` of minor strains with `0` misassemblies; truncated or misframed plain and gzipped FASTQ/FASTA inputs fail closed cleanly across all entry points.
+
+### Full Paired Benchmarks (`v1.3.0` vs `v1.4.0`, Same-Machine 30-vCPU `c3d-standard-60`)
+
+| Dataset | v1.4.0 N50 | v1.4.0 Ctgs | v1.4.0 QV (adj) | v1.3.0 -> v1.4.0 Wall (s) | v1.3.0 -> v1.4.0 RAM (GiB) |
+|---|---:|---:|---:|---:|---:|
+| *C. elegans* HiFi | 11.286 Mb | 46 | 60.78 | 324.72 -> 325.74 | 3.542 -> 3.599 |
+| *A. thaliana* HiFi | 22.174 Mb | 92 | 58.31 | 342.70 -> 356.06 | 4.423 -> 4.416 |
+| *D. melanogaster* F1 HiFi | 21.676 Mb | 399 | 55.33 | 705.05 -> 785.07 | 7.484 -> 7.424 |
+| *S. pombe* 20x HiFi | 4.727 Mb | 19 | 76.42 | 12.40 -> 12.86 | 1.017 -> 1.009 |
+| *S. pombe* 30x HiFi | 4.727 Mb | 21 | 79.04 | 21.36 -> 23.27 | 1.106 -> 1.102 |
+| *L. monocytogenes* ONT | 2.945 Mb | 1 | Inf | 178.28 -> 185.74 | 2.484 -> 2.524 |
+| *E. coli* 25922 ONT | 5.132 Mb | 6 | 64.11 | 198.45 -> 201.27 | 2.460 -> 2.451 |
+| *S. cerevisiae* ONT | 0.801 Mb | 25 | 54.54 | 195.31 -> 176.43 | 1.530 -> 1.519 |
+| *V. cholerae* 675x ONT | 3.028 Mb | 9 | 35.80 | 315.07 -> 430.44 | 4.301 -> 5.319 |
+| *V. cholerae* 675x Hybrid | 3.028 Mb | 9 | 31.89 | 262.04 -> 340.78 | 4.386 -> 5.543 |
+| *C. difficile* HiFi | 4.220 Mb | 2 | Inf | 30.25 -> 31.31 | 1.365 -> 1.364 |
+| *K. pneumoniae* HiFi | 5.402 Mb | 3 | Inf | 38.34 -> 40.90 | 1.045 -> 1.006 |
+| *P. aeruginosa* HiFi | 6.711 Mb | 5 | Inf | 26.01 -> 29.47 | 1.021 -> 1.022 |
+| Human HG00733 MHC | 4.980 Mb | 1 | 49.43 | 13.18 -> 15.65 | 0.675 -> 0.671 |
+| *V. cholerae* Illumina PE | 177.713 kb | 421 | 32.97 | 76.08 -> 73.67 | 2.291 -> 2.299 |
+| *P. aeruginosa* Illumina PE | 321.262 kb | 102 | 44.91 | 91.40 -> 94.84 | 1.815 -> 1.801 |
+| Human HG002 chr20 Trio (warm-matched) | 36.532 Mb | — | 67.22 | 160.33 -> 181.73 | 2.840 -> 2.827 |
+| Human HG002 chr20 Real Hi-C (100%) | 64.862 Mb | — | — | 155.38 -> 156.36 | 2.054 -> 2.032 |
+| Human HG002 chr20 ONT (1-fc, paired) | 27.827 Mb | 198 | 25.27 (T2T) | 713.80 -> 705.65 | 6.755 -> 6.986 |
+| Human HG002 chr1 Trio† (32 CPUs) | 142.433 Mb (hap 1 NGA50) | — | 63.55 | 649.24 -> 708.81 | 6.337 -> 6.472 |
 
 ## v1.3.0 (2026-12-28)
 

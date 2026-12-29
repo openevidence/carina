@@ -188,8 +188,9 @@ inline Endpoint fill(const char* a, int m, const char* b, int n, int half,
     const auto size = std::size_t(m) * sc.stride;
     if (sc.traceback.size() < size) sc.traceback.resize(size);
     sc.slopes.assign(words, {~Word{}, 0});
-    if (sc.matches.size() < 256u * words) sc.matches.resize(256u * words);
-    std::array<bool, 256> present{};
+    std::array<uint16_t, 256> slot_of;
+    slot_of.fill(UINT16_MAX);
+    uint16_t n_slots = 0;
     int indexed = 0, prior_first = 0;
     Endpoint result{};
     for (int i = 1; i <= m; ++i) {
@@ -200,12 +201,19 @@ inline Endpoint fill(const char* a, int m, const char* b, int n, int half,
         const int until = std::min(n, (last + 1) * width);
         for (; indexed < until; ++indexed) {
             const auto ch = static_cast<unsigned char>(b[reverse ? n - 1 - indexed : indexed]);
-            Word* line = sc.matches.data() + ch * words;
-            if (!present[ch]) { std::fill_n(line, words, Word{}); present[ch] = true; }
-            line[indexed / width] |= Word{1} << (indexed % width);
+            uint16_t& sl = slot_of[ch];
+            if (sl == UINT16_MAX) {
+                sl = n_slots++;
+                if (sc.matches.size() < (std::size_t)n_slots * (std::size_t)words) {
+                    sc.matches.resize(std::max<std::size_t>(8u, (std::size_t)n_slots) * (std::size_t)words);
+                }
+                std::fill_n(sc.matches.data() + (std::size_t)sl * (std::size_t)words, words, Word{});
+            }
+            sc.matches[(std::size_t)sl * (std::size_t)words + (std::size_t)(indexed / width)] |= Word{1} << (indexed % width);
         }
         const auto ch = static_cast<unsigned char>(a[reverse ? m - i : i - 1]);
-        const Word* match = sc.matches.data() + ch * words;
+        const uint16_t sl_a = slot_of[ch];
+        const Word* match = (sl_a != UINT16_MAX) ? (sc.matches.data() + (std::size_t)sl_a * (std::size_t)words) : nullptr;
         auto* row = sc.traceback.data() + std::size_t(i - 1) * sc.stride;
         int score = lo ? prior_first - 5 : -5 * i;
         int best = -5 * (m + n) - 1, col = 0;
@@ -214,7 +222,7 @@ inline Endpoint fill(const char* a, int m, const char* b, int n, int half,
             const int start = w == first ? lo % width : 0;
             const int end = w == last ? (hi - 1) % width + 1 : width;
             const Word valid = (~Word{} << start) & (~Word{} >> (width - end));
-            const Word eq = present[ch] ? match[w] & valid : 0;
+            const Word eq = match ? (match[w] & valid) : 0;
             const Word hp = sc.slopes[w].positive & valid, hn = sc.slopes[w].negative & valid;
             const Word g = eq | hn | cn;
             const Word z = g | ((((g & hp) + hp) ^ hp));

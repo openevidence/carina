@@ -448,7 +448,7 @@ static inline OvlGraph discover_overlaps(
             u_votes.clear(); u_conts.clear(); u_dovs.clear();
             bool all_compared = true;
             store.decode_rle(u, RU);
-            RU.quality = store.quality(u, false);
+            RU.quality = store.quality(u, false, RU.quality_buf);
             const int Lu = (int)RU.bases.size();
             const uint32_t ru = rank[u];
 
@@ -602,7 +602,7 @@ static inline OvlGraph discover_overlaps(
                 if (cg.rc) store.decode_rle_rc(cg.v, RV);
                 else store.decode_rle(cg.v, RV);
                 if (!align_axes(RU, RV, hits, cg.beg, cg.end, anc, sp.K, 300, pair_err, aln, asc)) return false;
-                RV.quality = store.quality(cg.v, cg.rc != 0u);
+                RV.quality = store.quality(cg.v, cg.rc != 0u, RV.quality_buf);
                 const int aln_len = aln.n_match + aln.n_sub + aln.n_indel;
                 const double llr_ovl = w_match_ovl * (double)aln.n_match - w_diff_ovl * (double)(aln.n_sub + aln.n_indel);
                 if (llr_ovl < min_ovl_llr) return false;

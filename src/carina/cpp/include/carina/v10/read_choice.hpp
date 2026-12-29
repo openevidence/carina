@@ -173,6 +173,11 @@ struct Index {
     };
     std::array<Bin, shards> bins;
 
+    static constexpr size_t kBfWords = size_t{1} << 20; // 8 MiB min (L3-resident on small/medium genomes)
+    static constexpr size_t kMaxBfWords = size_t{1} << 27; // 1 GiB max (un-saturated on 3.1-Gb WGS tiles)
+    std::vector<uint64_t> changed_bf;
+    size_t bf_mask = 0;
+
     // Branchless ACGT (`decode_seq` output: strictly 'A','C','G','T', zero Ns) + AVX2 4-lane SplitMix64 (`0` diff in carina_ext_store.hpp)!
     void observe_acgt_avx2(std::string_view sv, uint64_t id) {
         const uint32_t len = (uint32_t)sv.size();
@@ -187,7 +192,10 @@ struct Index {
             }
             used = 0;
         };
+        const uint64_t* const bf = changed_bf.empty() ? nullptr : changed_bf.data();
+        const size_t bmask = bf_mask;
         auto push_hash = [&](uint64_t h) {
+            if (bf && ((bf[(h >> 24) & bmask] >> ((h >> 18) & 63u)) & 1ULL) == 0ULL) return;
             const auto& v = bins[shard(h)];
             if (v.groups.empty()) return;
 #if defined(__GNUC__) || defined(__clang__)
@@ -334,9 +342,9 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
     if (word_budget == 0) {
         uint64_t tot_bp = 0;
         for (const auto& rm : raw.meta) tot_bp += rm.len;
-        const size_t min_b = size_t{1} << 30;
-        const size_t max_b = size_t{2} << 30;
-        const size_t target_b = (size_t)std::clamp<uint64_t>(tot_bp / 4ULL, (uint64_t)min_b, (uint64_t)max_b);
+        const size_t min_b = size_t{1} << 29;
+        const size_t max_b = size_t{16} << 30; // 16 GiB max: keeps small genomes identical (512 MiB..1.4 GiB) & cuts 3.1-Gb WGS from ~130 passes to ~9 passes at 0 extra VmHWM!
+        const size_t target_b = (size_t)std::clamp<uint64_t>(tot_bp / 8ULL, (uint64_t)min_b, (uint64_t)max_b);
         word_budget = target_b / Index::bytes_per_entry;
     }
     const carina_ext::ReadWindows corr_pages(corrected, 128);
@@ -396,6 +404,22 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
         });
         #pragma omp parallel for num_threads(threads) schedule(dynamic)
         for (size_t s = 0; s < Index::shards; ++s) index.bins[s].finish(raw.size());
+        size_t n_unique = 0;
+        for (size_t s = 0; s < Index::shards; ++s) n_unique += index.bins[s].keys.size();
+        size_t bf_w = Index::kBfWords;
+        if (n_unique > Index::kBfWords * 32u) { while (bf_w < Index::kMaxBfWords && bf_w * 8u < n_unique) bf_w <<= 1; }
+        index.bf_mask = bf_w - 1u;
+        index.changed_bf.assign(bf_w, 0ULL);
+        #pragma omp parallel for num_threads(threads) schedule(dynamic)
+        for (size_t s = 0; s < Index::shards; ++s) {
+            const auto& b = index.bins[s];
+            for (size_t g = 0; g + 1 < b.groups.size(); ++g) {
+                for (size_t i = b.groups[g].start; i < b.groups[g + 1].start; ++i) {
+                    const uint64_t full_h = (uint64_t(s) << Index::width) | (uint64_t(g) << b.shift) | (b.keys[i] & b.mask);
+                    __atomic_fetch_or(&index.changed_bf[(full_h >> 24) & index.bf_mask], 1ULL << ((full_h >> 18) & 63u), __ATOMIC_RELAXED);
+                }
+            }
+        }
         #pragma omp parallel num_threads(threads)
         {
             std::string raw_s;

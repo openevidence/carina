@@ -255,3 +255,35 @@ def test_a_child_without_markers_of_a_parent_is_no_mixed_up_sample(tmp_path: Pat
     for pair in ((wrong, parents[1]), (parents[0], wrong)):
         code, contigs, said = _run(tmp_path, "mixed_up", child, "--paternal", pair[0], "--maternal", pair[1])
         assert code == 2 and contigs == [] and "right sample" in said
+
+
+def test_odd_length_rc50_invariance_td343(tmp_path: Path) -> None:
+    """TD-343: 50%-RC bit-exact invariance on an odd-length (L % 961 != 0) circular replicon."""
+    rng = np.random.default_rng(343)
+    L = 40001  # L % 961 == 600 != 0
+    seq = _dna(rng, L)
+    reads_a = _long_reads(rng, seq, cov=25.0, err=0.0005, rlen=5000, circular=True)
+    flip = np.random.default_rng(34301)
+    reads_b = [_revcomp(r) if flip.random() < 0.5 else r for r in reads_a]
+    fq_a = _write(tmp_path / "fwd.fq", reads_a)
+    fq_b = _write(tmp_path / "rc50.fq", reads_b)
+    rc_a, ctgs_a, err_a = _run(tmp_path, "td343_a", fq_a)
+    rc_b, ctgs_b, err_b = _run(tmp_path, "td343_b", fq_b)
+    assert rc_a == 0, err_a
+    assert rc_b == 0, err_b
+    assert len(ctgs_a) == 1 and len(ctgs_a[0]) >= 39000
+    assert ctgs_a == ctgs_b
+
+
+def test_ultra_deep_chromosome_preserves_shallow_plasmid(tmp_path: Path) -> None:
+    """Per-read depth-capped thinning preserves shallow plasmids beside an ultra-deep (>250x) chromosome."""
+    rng = np.random.default_rng(14001)
+    chrom = _dna(rng, 60000)
+    plasmid = _dna(rng, 8000)
+    reads = _long_reads(rng, chrom, cov=500.0, err=0.001, rlen=4000, circular=True)
+    reads += _long_reads(rng, plasmid, cov=6.0, err=0.001, rlen=4000, circular=True)
+    fq = _write(tmp_path / "deep_chr_shallow_pl.fq", reads)
+    rc, ctgs, err = _run(tmp_path, "thin_pl", fq)
+    assert rc == 0, err
+    assert _held(ctgs, chrom) >= 0.99, f"chrom lost: {_held(ctgs, chrom)}"
+    assert _held(ctgs, plasmid) >= 0.95, f"shallow 8x plasmid lost under >300x chromosome thinning: {_held(ctgs, plasmid)}"

@@ -281,7 +281,8 @@ static inline uint64_t polish_contigs(
             std::vector<std::pair<int32_t, uint8_t>> weights; // of the read's tokens from here on, on the aligned strand
 
             #pragma omp for schedule(dynamic)
-            for (size_t batch = 0; batch < pages.size(); ++batch) for (uint32_t rid : pages[batch]) {
+            for (size_t batch = 0; batch < pages.size(); ++batch) {
+                for (uint32_t rid : pages[batch]) {
                 if (raw_store.meta[rid].rle_len < 200u) continue;
                 raw_store.decode_rle(rid, R_fwd);
                 const int Lr = (int)R_fwd.bases.size();
@@ -414,6 +415,8 @@ static inline uint64_t polish_contigs(
                                     weights.size() == 1 ? sa.aln : part_of(sa.aln, x == 0 ? 0 : weights[x].first, x + 1 < weights.size() ? weights[x + 1].first : Lr), wq, kMaxInsRle);
                     }
                 }
+                }
+
             }
         }
         raw_store.release_page_cache();
@@ -668,7 +671,10 @@ static inline uint64_t polish_contigs(
     uint64_t assembled_bp = 0;
     for (const auto& c : contigs) assembled_bp += c.seq.size();
     std::vector<ReadKind> kinds{{&raw_store, emp_eps_hpc, false}};
-    if (short_reads.reads && !short_reads.reads->empty()) kinds.push_back(short_reads);
+    if (short_reads.reads && !short_reads.reads->empty() &&
+        short_reads.reads->total_raw_bases >= 2ULL * std::max<uint64_t>(1ULL, assembled_bp)) {
+        kinds.push_back(short_reads);
+    }
     settle_on_shown_versions(contigs, kinds, contig_hap, n_threads, contig_flipped, tmp_dir);
     std::vector<const carina_ext::PackedReadStore*> witnesses;
     for (const ReadKind& kind : kinds) witnesses.push_back(kind.reads);

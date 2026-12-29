@@ -1828,3 +1828,50 @@ def test_multi_low_copy_circular_plasmids_monotone_preserved(tmp_path):
         exp_bp = 100_000 + 40_000 * k
         assert res.n_contigs == exp_n, f"K={k}: expected {exp_n} circles, got {res.n_contigs} (tot={res.total_bp})"
         assert abs(res.total_bp - exp_bp) <= 500, f"K={k}: expected ~{exp_bp} bp, got {res.total_bp}"
+
+
+def test_fail_closed_truncated_and_misframed_fastq_fasta(tmp_path: Path) -> None:
+    """Truncated or misframed plain & gzipped FASTQ/FASTA inputs fail closed with non-zero errors."""
+    import gzip as _gz
+    from carina.assembler import assemble
+
+    cases = {
+        "trunc_1line.fq": b"@r1\n",
+        "trunc_2line.fq": b"@r1\nACGTACGT\n",
+        "trunc_3line.fq": b"@r1\nACGTACGT\n+\n",
+        "missing_plus.fq": b"@r1\nACGTACGT\nXXXX\nIIIIIIII\n",
+        "empty_plus.fq": b"@r1\nACGTACGT\n\nIIIIIIII\n",
+        "len_mismatch.fq": b"@r1\nACGTACGT\n+\nIIII\n",
+        "misframed.txt": b"NOT_A_FASTA_OR_FASTQ_LINE\nACGTACGT\n",
+    }
+    for fname, payload in cases.items():
+        p = tmp_path / fname
+        p.write_bytes(payload)
+        with pytest.raises((RuntimeError, ValueError)):
+            assemble(reads=str(p), out_fasta=str(tmp_path / f"{fname}.out.fa"), threads=2)
+
+    good_fq_gz = _gz.compress(b"@r1\n" + b"ACGT" * 200 + b"\n+\n" + b"I" * 800 + b"\n")
+    p_tgz = tmp_path / "trunc.fq.gz"
+    p_tgz.write_bytes(good_fq_gz[: max(10, len(good_fq_gz) // 2)])
+    with pytest.raises((RuntimeError, ValueError)):
+        assemble(reads=str(p_tgz), out_fasta=str(tmp_path / "tgz.out.fa"), threads=2)
+
+    good_fa_gz = _gz.compress(b">r1\n" + b"ACGT" * 200 + b"\n")
+    p_fagz = tmp_path / "trunc.fa.gz"
+    p_fagz.write_bytes(good_fa_gz[: max(10, len(good_fa_gz) // 2)])
+    with pytest.raises((RuntimeError, ValueError)):
+        assemble(reads=str(p_fagz), out_fasta=str(tmp_path / "fagz.out.fa"), threads=2)
+
+    # Also exercise visit_reads() via 40 valid paternal reads + 1 misframed tail record (silently ignored in v1.3.0, fails closed in v1.4.0!)
+    import random as _rnd
+    _rng = _rnd.Random(7)
+    _s1 = "".join(_rng.choices("ACGT", k=4000)).encode()
+    _s2 = "".join(_rng.choices("ACGT", k=4000)).encode()
+    f_ch = tmp_path / "trio_child.fq"
+    f_ch.write_bytes(b"".join(f"@c{i}\n".encode() + (_s1 if i % 2 == 0 else _s2) + b"\n+\n" + b"I" * 4000 + b"\n" for i in range(40)))
+    f_pat = tmp_path / "trio_pat_corrupt_tail.fq"
+    f_pat.write_bytes(b"".join(f"@p{i}\n".encode() + _s1[:200] + b"\n+\n" + b"I" * 200 + b"\n" for i in range(40)) + b"@bad_tail\nACGTACGT\nXXXX\nIIIIIIII\n")
+    f_mat = tmp_path / "trio_mat.fq"
+    f_mat.write_bytes(b"".join(f"@m{i}\n".encode() + _s2[:200] + b"\n+\n" + b"I" * 200 + b"\n" for i in range(40)))
+    with pytest.raises((RuntimeError, ValueError)):
+        assemble(reads=str(f_ch), paternal=str(f_pat), maternal=str(f_mat), out_fasta=str(tmp_path / "trio_bad.out.fa"), threads=2)

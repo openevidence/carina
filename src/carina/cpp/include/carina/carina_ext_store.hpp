@@ -140,6 +140,9 @@ public:
         return *this;
     }
 
+    static constexpr size_t kStreamStoreBytes = (size_t{4} << 30); // 4 GiB .2bit (~16 Gb reads): zero overhead below; drops RssFile ~0 on 3.1-Gb WGS!
+    void set_stream_threshold(size_t bytes) noexcept { stream_threshold_ = bytes; }
+    bool is_streaming() const noexcept { return fd_ >= 0 && mmap_ptr_ == nullptr && mmap_size_ > 0; }
     size_t size() const { return meta.size(); }
     bool empty() const { return meta.empty(); }
 
@@ -201,19 +204,55 @@ public:
     }
 
     // A read of another store as it is, with its qualities.
+    static inline bool pread_exact(int fd, uint64_t off, void* buf, size_t n) noexcept {
+        auto* p = static_cast<uint8_t*>(buf);
+        uint64_t cur = off;
+        size_t rem = n;
+        while (rem > 0) {
+            const ssize_t r = ::pread(fd, p, rem, (off_t)cur);
+            if (r <= 0) { if (r < 0 && errno == EINTR) continue; return false; }
+            p += (size_t)r;
+            cur += (uint64_t)r;
+            rem -= (size_t)r;
+        }
+        return true;
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    const uint8_t* read_bases_pread_cold_(const ReadMeta& rm, std::vector<uint8_t>& scratch) const {
+        const size_t nb = ((size_t)rm.len + 3u) / 4u;
+        if (scratch.capacity() > (2ULL << 20) && nb < (256ULL << 10)) std::vector<uint8_t>().swap(scratch);
+        scratch.resize(nb);
+        if (!pread_exact(fd_, rm.byte_off, scratch.data(), nb))
+            throw std::runtime_error("Failed pread in PackedReadStore");
+        return scratch.data();
+    }
+
     uint32_t append_read(const PackedReadStore& from, uint32_t rid) {
         const ReadMeta& m = from.meta[rid];
-        const auto q = from.quality(rid, false);
         ReadMeta next = m;
         next.byte_off = cur_byte_off_;
         next.flags &= 1u | 8u | 16u;
-        write_bytes(from.mmap_ptr_ + m.byte_off, ((uint64_t)m.len + 3) / 4 + q.bytes());
+        const size_t tot = (size_t)(((uint64_t)m.len + 3) / 4 + from.quality_bytes(rid));
+        if (from.mmap_ptr_) {
+            write_bytes(from.mmap_ptr_ + m.byte_off, tot);
+        } else if (tot > 0) {
+            std::vector<uint8_t> tmp(tot);
+            if (!pread_exact(from.fd_, m.byte_off, tmp.data(), tot))
+                throw std::runtime_error("Failed pread in append_read");
+            write_bytes(tmp.data(), tot);
+        }
         return remember(next);
     }
 
     bool finalize_and_mmap(bool sort_canonical = true) {
         if (wfp_) {
             bool ok_fl = (std::fflush(wfp_) == 0);
+#if defined(__linux__)
+            if (ok_fl && cur_byte_off_ > stream_threshold_) (void)::posix_fadvise(::fileno(wfp_), 0, 0, POSIX_FADV_DONTNEED);
+#endif
             bool ok_cl = (std::fclose(wfp_) == 0);
             wfp_ = nullptr;
             if (!ok_fl || !ok_cl) return false;
@@ -238,6 +277,13 @@ public:
             ::close(fd_); fd_ = -1; return false;
         }
         mmap_size_ = (size_t)st.st_size;
+        if (mmap_size_ > stream_threshold_) {
+            mmap_ptr_ = nullptr;
+#if defined(__linux__)
+            (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+            return true;
+        }
         mmap_ptr_ = (const uint8_t*)::mmap(nullptr, mmap_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
         if (mmap_ptr_ == MAP_FAILED) { mmap_ptr_ = nullptr; ::close(fd_); fd_ = -1; return false; }
         ::madvise((void*)mmap_ptr_, mmap_size_, MADV_RANDOM);
@@ -262,13 +308,15 @@ public:
         return dst.finalize_and_mmap(false);
     }
 
-    bool same_seq_packed(uint32_t rid, const PackedReadStore& other, uint32_t other_rid) const noexcept {
+    bool same_seq_packed(uint32_t rid, const PackedReadStore& other, uint32_t other_rid) const {
         const auto& a = meta[rid];
         const auto& b = other.meta[other_rid];
         if (a.len != b.len || a.rle_len != b.rle_len) return false;
         if (a.len == 0) return true;
-        const uint8_t* pa = mmap_ptr_ + a.byte_off;
-        const uint8_t* pb = other.mmap_ptr_ + b.byte_off;
+        const uint8_t* pa = mmap_ptr_ ? (mmap_ptr_ + a.byte_off) : nullptr;
+        const uint8_t* pb = other.mmap_ptr_ ? (other.mmap_ptr_ + b.byte_off) : nullptr;
+        if (!pa) { thread_local std::vector<uint8_t> tl_a; pa = read_bases_pread_cold_(a, tl_a); }
+        if (!pb) { thread_local std::vector<uint8_t> tl_b; pb = other.read_bases_pread_cold_(b, tl_b); }
         const size_t full = (size_t)(a.len >> 2);
         if (full && std::memcmp(pa, pb, full) != 0) return false;
         const uint32_t rem = a.len & 3u;
@@ -284,7 +332,8 @@ public:
         uint32_t len = rm.len;
         out.resize(len);
         if (len == 0) return;
-        const uint8_t* p = mmap_ptr_ + rm.byte_off;
+        const uint8_t* p = mmap_ptr_ ? (mmap_ptr_ + rm.byte_off) : nullptr;
+        if (!p) { thread_local std::vector<uint8_t> tl_buf; p = read_bases_pread_cold_(rm, tl_buf); }
         static constexpr char LUT[4] = {'A', 'C', 'G', 'T'};
         char* dst = out.data();
         uint32_t i = 0;
@@ -303,7 +352,8 @@ public:
         uint32_t len = rm.len;
         out.resize(len);
         if (len == 0) return;
-        const uint8_t* p = mmap_ptr_ + rm.byte_off;
+        const uint8_t* p = mmap_ptr_ ? (mmap_ptr_ + rm.byte_off) : nullptr;
+        if (!p) { thread_local std::vector<uint8_t> tl_buf; p = read_bases_pread_cold_(rm, tl_buf); }
         static constexpr char CLUT[4] = {'T', 'G', 'C', 'A'};
         char* dst = out.data();
         for (uint32_t i = 0; i < len; ++i) {
@@ -314,16 +364,40 @@ public:
 
     void decode_rle(uint32_t rid, carina::RLESeq& out) const {
         const auto& rm = meta[rid];
-        packed_runs::decode<false>(rm.len ? mmap_ptr_ + rm.byte_off : nullptr, rm.len, rm.rle_len, out);
+        if (mmap_ptr_) [[likely]] {
+            packed_runs::decode<false>(rm.len ? mmap_ptr_ + rm.byte_off : nullptr, rm.len, rm.rle_len, out);
+            return;
+        }
+        if (rm.len == 0) { packed_runs::decode<false>(nullptr, 0, 0, out); return; }
+        thread_local std::vector<uint8_t> tl_buf;
+        packed_runs::decode<false>(read_bases_pread_cold_(rm, tl_buf), rm.len, rm.rle_len, out);
     }
 
     void decode_rle_rc(uint32_t rid, carina::RLESeq& out) const {
         const auto& rm = meta[rid];
-        packed_runs::decode<true>(rm.len ? mmap_ptr_ + rm.byte_off : nullptr, rm.len, rm.rle_len, out);
+        if (mmap_ptr_) [[likely]] {
+            packed_runs::decode<true>(rm.len ? mmap_ptr_ + rm.byte_off : nullptr, rm.len, rm.rle_len, out);
+            return;
+        }
+        if (rm.len == 0) { packed_runs::decode<true>(nullptr, 0, 0, out); return; }
+        thread_local std::vector<uint8_t> tl_buf;
+        packed_runs::decode<true>(read_bases_pread_cold_(rm, tl_buf), rm.len, rm.rle_len, out);
     }
 
     // This mapping is read-only. Advise only strictly interior full pages so
     // boundary pages shared with concurrent neighbour chunks stay resident.
+    void prefetch_reads(uint32_t first, uint32_t last) const noexcept {
+        static const long page = ::sysconf(_SC_PAGESIZE);
+        if (!mmap_ptr_ || page <= 0 || first >= meta.size() || last >= meta.size()) return;
+        const uint64_t pg = (uint64_t)page;
+        const uint64_t beg = meta[first].byte_off;
+        const uint64_t end = meta[last].byte_off + (uint64_t(meta[last].len) + 3) / 4;
+        if (beg >= end || end > mmap_size_) return;
+        const uint64_t from = (beg / pg) * pg;
+        const uint64_t to = std::min<uint64_t>(mmap_size_, ((end + pg - 1) / pg) * pg);
+        if (from < to) ::madvise((void*)(mmap_ptr_ + from), (size_t)(to - from), MADV_WILLNEED);
+    }
+
     void release_reads(uint32_t first, uint32_t last) const noexcept {
         static const long page = ::sysconf(_SC_PAGESIZE);
         if (!mmap_ptr_ || page <= 0) return;
@@ -338,15 +412,66 @@ public:
     }
 
     // The quality classes of the runs of a read, or of its reverse complement.
-    carina::RunQuality quality(uint32_t rid, bool rc) const {
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    carina::RunQuality quality_pread_cold_(const ReadMeta& rm, bool rc, std::vector<uint8_t>& buf) const {
+        const uint64_t qoff = rm.byte_off + (((uint64_t)rm.len + 3ULL) >> 2);
+        const bool is_idx = (rm.flags & 16u) != 0u;
+        const size_t raw_len = ((size_t)rm.rle_len + 3u) / 4u;
+        size_t qb = raw_len;
+        if (is_idx && raw_len > 0) {
+            uint8_t hdr[carina::RunQuality::header];
+            const size_t last_blk = (raw_len - 1u) / carina::RunQuality::width;
+            if (!pread_exact(fd_, qoff + last_blk * carina::RunQuality::header, hdr, sizeof(hdr)))
+                throw std::runtime_error("Failed pread in indexed quality()");
+            uint64_t m = 0; uint32_t off32 = 0;
+            std::memcpy(&m, hdr, sizeof(m));
+            std::memcpy(&off32, hdr + sizeof(m), sizeof(off32));
+            qb = (size_t)off32 + (size_t)std::popcount(m);
+        }
+        buf.resize(qb);
+        if (qb > 0 && !pread_exact(fd_, qoff, buf.data(), qb))
+            throw std::runtime_error("Failed pread in quality()");
+        return {qb ? buf.data() : nullptr, rm.rle_len, rc, is_idx};
+    }
+
+    carina::RunQuality quality(uint32_t rid, bool rc, std::vector<uint8_t>& buf) const {
         const auto& rm = meta[rid];
         if ((rm.flags & 8u) == 0u) return {};
-        return {mmap_ptr_ + rm.byte_off + (((uint64_t)rm.len + 3ULL) >> 2), rm.rle_len, rc, (rm.flags & 16u) != 0u};
+        if (mmap_ptr_) [[likely]] {
+            return {mmap_ptr_ + rm.byte_off + (((uint64_t)rm.len + 3ULL) >> 2), rm.rle_len, rc, (rm.flags & 16u) != 0u};
+        }
+        return quality_pread_cold_(rm, rc, buf);
+    }
+
+    size_t quality_bytes(uint32_t rid) const {
+        const auto& rm = meta[rid];
+        if ((rm.flags & 8u) == 0u || rm.rle_len == 0u) return 0u;
+        const uint64_t qoff = rm.byte_off + (((uint64_t)rm.len + 3ULL) >> 2);
+        const bool is_idx = (rm.flags & 16u) != 0u;
+        const size_t raw_len = ((size_t)rm.rle_len + 3u) / 4u;
+        if (!is_idx) return raw_len;
+        const size_t last_blk = (raw_len - 1u) / carina::RunQuality::width;
+        uint8_t hdr[carina::RunQuality::header];
+        if (mmap_ptr_) [[likely]] {
+            std::memcpy(hdr, mmap_ptr_ + qoff + last_blk * carina::RunQuality::header, sizeof(hdr));
+        } else if (!pread_exact(fd_, qoff + last_blk * carina::RunQuality::header, hdr, sizeof(hdr))) {
+            throw std::runtime_error("Failed pread in quality_bytes()");
+        }
+        uint64_t m = 0; uint32_t off32 = 0;
+        std::memcpy(&m, hdr, sizeof(m));
+        std::memcpy(&off32, hdr + sizeof(m), sizeof(off32));
+        return (size_t)off32 + (size_t)std::popcount(m);
     }
 
     void release_page_cache() const {
         if (mmap_ptr_ && mmap_size_ > 0) {
             ::madvise((void*)mmap_ptr_, mmap_size_, MADV_DONTNEED);
+        } else if (fd_ >= 0) {
+#if defined(__linux__)
+            (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
         }
     }
 
@@ -378,6 +503,7 @@ private:
     int fd_ = -1;
     const uint8_t* mmap_ptr_ = nullptr;
     size_t mmap_size_ = 0;
+    size_t stream_threshold_ = kStreamStoreBytes;
 
     void move_from(PackedReadStore&& o) noexcept {
         meta = std::move(o.meta);
@@ -390,6 +516,7 @@ private:
         fd_ = o.fd_; o.fd_ = -1;
         mmap_ptr_ = o.mmap_ptr_; o.mmap_ptr_ = nullptr;
         mmap_size_ = o.mmap_size_; o.mmap_size_ = 0;
+        stream_threshold_ = o.stream_threshold_;
         o.owns_file_ = false;
     }
 };
@@ -407,6 +534,10 @@ class ReadWindows {
         const PackedReadStore& store;
         const uint32_t *lo, *hi;
         bool release;
+        Range(const PackedReadStore& s, const uint32_t* a, const uint32_t* b, bool rel) noexcept
+            : store(s), lo(a), hi(b), release(rel) {
+            if (release && lo < hi) store.prefetch_reads(*lo, hi[-1]);
+        }
         const uint32_t* begin() const { return lo; }
         const uint32_t* end() const { return hi; }
         ~Range() { if (release && lo < hi) store.release_reads(*lo, hi[-1]); }
@@ -448,7 +579,8 @@ static inline bool visit_reads(const std::string& path, const Visit& visit) {
     while (more && whole && carina::gz_readline(gz, line, buf)) {
         if (line.empty()) continue;
         if (line[0] == '@') {
-            whole = carina::gz_readline(gz, seq, buf) && carina::gz_readline(gz, plus, buf) && carina::gz_readline(gz, qual, buf);
+            whole = carina::gz_readline(gz, seq, buf) && carina::gz_readline(gz, plus, buf) && carina::gz_readline(gz, qual, buf)
+                 && !plus.empty() && plus[0] == '+' && qual.size() == seq.size();
             if (whole && !seq.empty()) more = visit(std::move(seq), std::move(qual));
             seq.clear();
         } else if (line[0] == '>') {

@@ -7,6 +7,7 @@ import sys
 
 from carina import __version__
 from carina.assembler import assemble
+from carina.pbx_qc import PbxError, evaluate_assembly_against_pbx
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,6 +38,19 @@ def main(argv: list[str] | None = None) -> int:
     p_asm.add_argument("--tmp-dir", default=None, help="Optional scratch directory for external-memory shards.")
     p_asm.add_argument("--external-mem", action="store_true", help="Force external-memory sharded WGS engine.")
     p_asm.add_argument("-t", "--threads", type=int, default=None, help="OpenMP CPU thread count.")
+    p_asm.add_argument("--pbx-qc", default=None, help="Optional Panbiota .pbx single-cell atlas path or URL for post-assembly expressed-gene QC.")
+    p_asm.add_argument("--pbx-transcripts", default=None, help="Optional gene/transcript FASTA for canonical k-mer expressed-gene recovery with --pbx-qc.")
+    p_asm.add_argument("--pbx-annotation", default=None, help="Optional GTF/GFF3 annotation file for coordinate expressed-gene QC with --pbx-qc.")
+
+    p_pbx = sub.add_parser("pbx-qc", help="Evaluate an assembled FASTA against a Panbiota .pbx single-cell atlas.")
+    p_pbx.add_argument("assembly", help="Assembled contigs FASTA (.gz supported).")
+    p_pbx.add_argument("pbx", help="Panbiota .pbx file path or HTTP(S) URL.")
+    p_pbx.add_argument("--transcripts", default=None, help="Optional gene/transcript FASTA for canonical k-mer expressed-gene recovery.")
+    p_pbx.add_argument("--annotation", default=None, help="Optional GTF/GFF3 annotation mapping gene_name/gene_id to contigs.")
+    p_pbx.add_argument("--k", type=int, default=21, help="Canonical k-mer length for transcript matching (default: 21).")
+    p_pbx.add_argument("--min-kmer-frac", type=float, default=0.5, help="Minimum transcript k-mer fraction to call a gene recovered (default: 0.5).")
+    p_pbx.add_argument("--top-n", type=int, default=25, help="Number of top expressed genes to report (default: 25).")
+    p_pbx.add_argument("--json", dest="out_json", default=None, help="Optional path to write the QC report JSON.")
 
     args = parser.parse_args(argv)
 
@@ -66,27 +80,56 @@ def main(argv: list[str] | None = None) -> int:
         except (RuntimeError, FileNotFoundError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        print(
-            json.dumps(
-                {
-                    "fasta": str(res.fasta_path),
-                    "primary_fasta": str(res.primary_fasta_path) if res.primary_fasta_path else None,
-                    "hap1_fasta": str(res.hap1_fasta_path) if res.hap1_fasta_path else None,
-                    "hap2_fasta": str(res.hap2_fasta_path) if res.hap2_fasta_path else None,
-                    "gfa": str(res.gfa_path) if res.gfa_path else None,
-                    "unphased_joins": str(res.unphased_joins_path) if res.unphased_joins_path else None,
-                    "trio_mode": res.trio_mode,
-                    "n_contigs": res.n_contigs,
-                    "total_bp": res.total_bp,
-                    "n50": res.n50,
-                    "n_circular": res.n_circular,
-                    "regimes_detected": res.regimes_detected,
-                    "mode": res.mode,
-                    "elapsed_s": res.elapsed_s,
-                },
-                indent=2,
+        payload = {
+            "fasta": str(res.fasta_path),
+            "primary_fasta": str(res.primary_fasta_path) if res.primary_fasta_path else None,
+            "hap1_fasta": str(res.hap1_fasta_path) if res.hap1_fasta_path else None,
+            "hap2_fasta": str(res.hap2_fasta_path) if res.hap2_fasta_path else None,
+            "gfa": str(res.gfa_path) if res.gfa_path else None,
+            "unphased_joins": str(res.unphased_joins_path) if res.unphased_joins_path else None,
+            "trio_mode": res.trio_mode,
+            "n_contigs": res.n_contigs,
+            "total_bp": res.total_bp,
+            "n50": res.n50,
+            "n_circular": res.n_circular,
+            "regimes_detected": res.regimes_detected,
+            "mode": res.mode,
+            "elapsed_s": res.elapsed_s,
+        }
+        if args.pbx_qc:
+            qc_fa = res.primary_fasta_path or res.fasta_path
+            try:
+                payload["pbx_qc"] = evaluate_assembly_against_pbx(
+                    qc_fa,
+                    args.pbx_qc,
+                    transcripts_fasta=args.pbx_transcripts,
+                    annotation_gtf=args.pbx_annotation,
+                )
+            except (PbxError, FileNotFoundError, ValueError, OSError) as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if args.command == "pbx-qc":
+        try:
+            rep = evaluate_assembly_against_pbx(
+                args.assembly,
+                args.pbx,
+                transcripts_fasta=args.transcripts,
+                annotation_gtf=args.annotation,
+                k=args.k,
+                min_kmer_frac=args.min_kmer_frac,
+                top_n=args.top_n,
             )
-        )
+        except (PbxError, FileNotFoundError, ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        txt = json.dumps(rep, indent=2)
+        if args.out_json:
+            with open(args.out_json, "w", encoding="utf-8") as fh:
+                fh.write(txt + "\n")
+        print(txt)
         return 0
 
     return 1

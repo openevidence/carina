@@ -156,11 +156,13 @@ struct RunQuality {
         return p;
     }
     size_t bytes() const {
+        if (n == 0 || !packed) return 0;
         const size_t len = ((size_t)n + 3) / 4;
         return indexed ? offset(len - 1) + std::popcount(presence(len - 1)) : len;
     }
     uint8_t operator[](size_t t) const {
         if (t >= n) return 3u;
+        if (!packed) return 3u;
         const size_t i = rc ? n - 1u - t : t;
         size_t at = i >> 2;
         if (indexed) {
@@ -178,6 +180,7 @@ struct RLESeq {
     std::vector<uint16_t> runs;
     int raw_len = 0;
     RunQuality quality; // set from PackedReadStore::quality
+    std::vector<uint8_t> quality_buf; // owned backing buffer ONLY in >4 GiB pread streaming mode
 };
 
 static inline RLESeq rle_encode(const std::string& s) {
