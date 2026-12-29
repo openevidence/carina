@@ -36,7 +36,9 @@ struct HpcSpectrum {
     uint64_t modal_cov = 0;
     uint64_t valley_cov = 0;
     uint64_t solid_q25_cov = 0;
+    uint64_t solid_q75_cov = 0;
     double f_err = 0.0;
+    std::vector<uint32_t> read_med_cov; // populated ONLY when modal_cov > 224 && solid_q75_cov > 224
     double emp_eps_hpc = 0.004;
     bool ok = false;
 };
@@ -313,6 +315,51 @@ public:
         next_flush_ = std::max(init_flush_, counts_.size() / 2);
     }
 
+    uint32_t lookup_count_(uint64_t ck) const noexcept {
+        auto it = std::lower_bound(counts_.begin(), counts_.end(), ck,
+            [](const std::pair<uint64_t, uint32_t>& kv, uint64_t k) { return kv.first < k; });
+        return (it != counts_.end() && it->first == ck) ? it->second : 0u;
+    }
+
+    // Exact strand-symmetric canonical q75 k-mer count d(r) per read (computed ONLY when modal_cov > 224 && solid_q75_cov > 224):
+    void compute_read_medians(const carina_ext::PackedReadStore& store, [[maybe_unused]] int n_threads, std::vector<uint32_t>& out_med) const {
+        const size_t N = store.size();
+        out_med.assign(N, 0u);
+        if (counts_.empty() || N == 0) return;
+        #pragma omp parallel num_threads(std::max(1, n_threads))
+        {
+            std::string s;
+            std::vector<uint32_t> occs;
+            #pragma omp for schedule(dynamic, 64)
+            for (size_t i = 0; i < N; ++i) {
+                store.decode_seq((uint32_t)i, s);
+                occs.clear();
+                uint64_t kf = 0, kr = 0;
+                int prev = -1, run = 0;
+                for (size_t p = 0; p < s.size(); ++p) {
+                    const int b = spec_detail::base_code_spec(s[p]);
+                    if (b < 0) { prev = -1; run = 0; kf = kr = 0; continue; }
+                    if (b == prev) continue;
+                    prev = b;
+                    kf = ((kf << 2) | (uint64_t)b) & kSpecMask;
+                    kr = (kr >> 2) | ((3ULL - (uint64_t)b) << 40);
+                    if (++run >= kSpecK) {
+                        const uint64_t ck = (kf < kr) ? kf : kr;
+                        if (subsample_mask_ == 0ULL || (spec_detail::mix64_spec(ck) & subsample_mask_) == 0ULL) {
+                            const uint32_t c = lookup_count_(ck);
+                            if (c > 0u) occs.push_back(c);
+                        }
+                    }
+                }
+                if (!occs.empty()) {
+                    const size_t q3 = (occs.size() * 3u) / 4u;
+                    std::nth_element(occs.begin(), occs.begin() + (ptrdiff_t)q3, occs.end());
+                    out_med[i] = occs[q3];
+                }
+            }
+        }
+    }
+
     HpcSpectrum finalize() {
         flush_();
         HpcSpectrum out{};
@@ -413,12 +460,14 @@ public:
             if ((uint64_t)c32 <= valley) err_occ += nd * (uint64_t)c32;
             else solid_uniq += nd;
         }
-        uint64_t solid_q25 = mode_c, acc_solid = 0;
+        uint64_t solid_q25 = mode_c, solid_q75 = mode_c, acc_solid = 0;
         if (solid_uniq > 0ULL) {
+            bool got_q25 = false, got_q75 = false;
             for (const auto& [c32, nd] : hist) {
                 if ((uint64_t)c32 <= valley) continue;
                 acc_solid += nd;
-                if (acc_solid * 4ULL >= solid_uniq) { solid_q25 = (uint64_t)c32; break; }
+                if (!got_q25 && acc_solid * 4ULL >= solid_uniq) { solid_q25 = (uint64_t)c32; got_q25 = true; }
+                if (!got_q75 && acc_solid * 4ULL >= 3ULL * solid_uniq) { solid_q75 = (uint64_t)c32; got_q75 = true; break; }
             }
         }
         const double f_err = (double)err_occ / (double)tot_occ;
@@ -426,6 +475,7 @@ public:
         out.modal_cov = mode_c;
         out.valley_cov = valley;
         out.solid_q25_cov = solid_q25;
+        out.solid_q75_cov = solid_q75;
         out.f_err = f_err;
         out.emp_eps_hpc = std::clamp(eps_raw, kMinEpsHpc, kMaxEpsHpc);
         return out;
@@ -534,7 +584,9 @@ static inline HpcSpectrum estimate_hpc_spectrum_from_store(
                 store.decode_seq(i, s);
                 if (!s.empty()) acc.add_seq(s.data(), s.size());
             }
-            return acc.finalize();
+            HpcSpectrum sp = acc.finalize();
+            if (sp.modal_cov > 224u && sp.solid_q75_cov > 224u) acc.compute_read_medians(store, 1, sp.read_med_cov);
+            return sp;
         }
         // Process reads in RLE-budgeted chunks (~kFlushRawCount/2 expected sampled occs per worker
         // per chunk, i.e. ~16 MiB raw_buf + <=32 MiB sorted counts = <50 MiB/worker peak, so 32
@@ -580,7 +632,9 @@ static inline HpcSpectrum estimate_hpc_spectrum_from_store(
             global_acc.merge_from(tls[0]);
             cb = ce;
         }
-        return global_acc.finalize();
+        HpcSpectrum sp = global_acc.finalize();
+        if (sp.modal_cov > 224u && sp.solid_q75_cov > 224u) global_acc.compute_read_medians(store, n_workers, sp.read_med_cov);
+        return sp;
     };
     const uint64_t init_mask = (store.total_rle_bases < HpcSpectrumAccumulator::kTinyStoreRle)
         ? 0ULL : HpcSpectrumAccumulator::kSubsampleMask;

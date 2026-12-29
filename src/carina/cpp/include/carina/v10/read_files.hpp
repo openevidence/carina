@@ -32,7 +32,7 @@ public:
         if (!whole_) return false;
         const char format = header_[0];
         if (format == '@') {
-            whole_ = in_.line(bases) && in_.line(header_) && in_.line(qualities) && header_[0] == '+' && qualities.size() == bases.size();
+            whole_ = in_.line(bases) && in_.line(header_) && in_.line(qualities) && !header_.empty() && header_[0] == '+' && qualities.size() == bases.size();
             header_.clear();
             return whole_;
         }

@@ -535,7 +535,7 @@ void stored_qualities() {
     for (uint32_t r = 0; r < seqs.size(); ++r) for (bool rc : {false, true}) {
         carina::RLESeq seq;
         if (rc) store.decode_rle_rc(r, seq); else store.decode_rle(r, seq);
-        seq.quality = store.quality(r, rc);
+        seq.quality = store.quality(r, rc, seq.quality_buf);
         const size_t n = classes[r].size();
         same &= seq.runs.size() == n;
         for (size_t t = 0; t < n; ++t) same &= seq.quality[t] == classes[r][rc ? n - 1 - t : t];

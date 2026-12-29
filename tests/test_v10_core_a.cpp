@@ -228,6 +228,152 @@ static bool test_unconfirmed_ends_are_cut(const std::string& dir) {
     return good;
 }
 
+
+
+static bool test_shown_versions_kLongest48_and_bg_diff_mol_llr() {
+    using namespace carina::v10::detail;
+    // Construct a strand-asymmetric contig + molecules where:
+    //  (a) a valid kLongest=48 homopolymer Difference has d.n=40, d.m=39 (33 <= d.m <= 48), which
+    //      overflowed rc_sv_buf[32] in freeze_error_tables() and update_mol_llr() before the R2 fix;
+    //  (b) each strand-+ molecule carries 20 background G5->G4 Difference observations, which
+    //      update_mol_llr() previously dropped because kinds[kind].differences was swapped empty!
+    struct FakeCtg { std::string seq; };
+    std::string cseq(4000, 'C');
+    const char pat[4] = {'A', 'C', 'G', 'T'};
+    for (size_t i = 0; i < cseq.size(); ++i) cseq[i] = pat[(i * 7u + 3u) & 3u];
+    cseq[398] = 'T'; cseq[399] = 'C';
+    for (size_t i = 400; i < 438; ++i) cseq[i] = 'A';
+    cseq[438] = 'G'; cseq[439] = 'T';
+    for (int k = 0; k < 20; ++k) {
+        size_t pos = 600u + (size_t)k * 100u;
+        cseq[pos - 2] = 'C'; cseq[pos - 1] = 'A';
+        for (size_t j = 0; j < 5; ++j) cseq[pos + j] = 'G';
+        cseq[pos + 5] = 'T'; cseq[pos + 6] = 'C';
+    }
+    std::vector<FakeCtg> ctgs(1);
+    ctgs[0].seq = cseq;
+
+    VersionLaw::Place pl;
+    pl.before = "CGATCGATCGATCA";
+    pl.behind = "TCGATCGATCGATC";
+    // True contig is GGGGG (v0); strand-+ molecules erroneously delete 1 G -> GGGG (v1) on every molecule!
+    pl.versions = {"GGGGG", "GGGG"};
+    pl.shown = {{0u, 0u, 24.0}, {1u, 0u, 24.0}};
+
+    VersionLaw::Elsewhere ew;
+    ew.every = 1.0;
+    ew.depth = 48.0;
+    ew.differences.resize(1);
+    {
+        uint32_t around = 0;
+        for (size_t i = 0; i < cseq.size(); ++i) {
+            if (i + (size_t)ReadErrors::kBeside < cseq.size()) around = ReadErrors::extend(around, cseq[i + (size_t)ReadErrors::kBeside]);
+            if (i >= (size_t)ReadErrors::kBeside && i + (size_t)ReadErrors::kBeside < cseq.size()) ew.over.see(around, 48.0);
+        }
+    }
+
+    const size_t n_mol = 48;
+    std::vector<uint8_t> mol_tie(n_mol, 0u);
+    for (size_t m = 0; m < 24; ++m) {
+        const uint32_t mid_p = (uint32_t)m;
+        const uint32_t mid_m = (uint32_t)(24 + m);
+        const uint64_t mh_p = 0x10000ULL + (uint64_t)m;
+        mol_tie[mid_m] = 1u;
+        // Strand-+ molecules show erroneous GGGG (version 1); strand-- molecules show true GGGGG (version 0)
+        pl.mol_obs.push_back({mid_p, 65535u, 1u, 0u});
+        pl.mol_obs.push_back({mid_m, 65535u, 0u, 0u});
+        // Long 39-bp Difference (33 <= d.m <= 48) exercising rc_sv_buf / rc_win_buf!
+        Difference ld;
+        ld.cid = 0; ld.at = 399; ld.n = 40; ld.m = 39;
+        ld.mol_hash = mh_p; ld.mol_id = mid_p;
+        ld.seq[0] = 'C';
+        for (size_t j = 1; j < 38; ++j) ld.seq[j] = 'A';
+        ld.seq[38] = 'G';
+        ew.differences[0].push_back(ld);
+        // 20 background G5->G4 diffs on strand-+ molecules (testing update_mol_llr reads canon_diffs!)
+        for (int k = 0; k < 20; ++k) {
+            Difference bd;
+            bd.cid = 0; bd.at = (uint32_t)(600 + k * 100); bd.n = 5; bd.m = 4;
+            bd.mol_hash = mh_p; bd.mol_id = mid_p;
+            std::memcpy(bd.seq.data(), "GGGG", 4);
+            ew.differences[0].push_back(bd);
+        }
+    }
+    std::vector<VersionLaw::Place> places = {pl};
+    std::vector<VersionLaw::Elsewhere> kinds = {ew};
+    VersionLaw law;
+    law.judge(places, kinds, ctgs, 2, n_mol, mol_tie.data());
+    // Must complete with zero ASan/UBSan stack overflow AND activate 2-strand pore model (|lp - lm| > 1.0)!
+    ReadErrors::Scratch sc;
+    const size_t b = (size_t)ReadErrors::kBeside;
+    const std::string w_fwd = std::string(b, 'C') + "AGGGGGTC" + std::string(b, 'A');
+    std::string w_rev(w_fwd.size(), 'A');
+    for (size_t i = 0; i < w_fwd.size(); ++i) w_rev[i] = carina::comp_base(w_fwd[w_fwd.size() - 1u - i]);
+    const double lp = law.errors[0].show(w_fwd, b + 1u, 5u, "GGGG", sc, -HUGE_VAL, nullptr);
+    const double lm = law.errors[0].show(w_rev, b + 2u, 5u, "CCCC", sc, -HUGE_VAL, nullptr);
+    const double asym = std::fabs(lp - lm);
+    const bool ok = (places[0].right == 0u) && (asym > 1.0);
+    std::cout << "[test_shown_versions_kLongest48_and_bg_diff_mol_llr] right="
+              << places[0].right << " lp=" << lp << " lm=" << lm << " asym=" << asym
+              << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
+static bool test_packed_read_store_mmap_vs_pread_bit_exact() {
+    const auto td = std::filesystem::temp_directory_path();
+    const std::string p_mm = (td / ("carina_test_mm_" + std::to_string(::getpid()) + ".2bit")).string();
+    const std::string p_pr = (td / ("carina_test_pr_" + std::to_string(::getpid()) + ".2bit")).string();
+    const std::string p_cp = (td / ("carina_test_cp_" + std::to_string(::getpid()) + ".2bit")).string();
+    std::vector<std::string> seqs = {
+        "ACGTTTTAAACCCGGGATTTTCCCGGGAACGTACGTTTAAA",
+        std::string(600, 'A') + "CGTACGT" + std::string(400, 'G') + "TTAA",
+        "TGCATGCAACGTTTTCCCGGGAAATTTCCCGGG",
+    };
+    carina_ext::PackedReadStore s_mm, s_pr;
+    if (!s_mm.open_for_write(p_mm, true) || !s_pr.open_for_write(p_pr, true)) return false;
+    s_pr.set_stream_threshold(1u); // Force pread streaming mode even on tiny store!
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        std::vector<uint8_t> bytes;
+        const uint32_t rle_len = carina_ext::pack_dna_2bit(seqs[i], bytes);
+        std::vector<uint8_t> qcls(rle_len, 3u);
+        for (uint32_t j = 0; j < rle_len; j += 7u) qcls[j] = (uint8_t)(j % 3u);
+        const bool wq = carina_ext::pack_quality(qcls, bytes);
+        const auto h = carina_ext::fast_hash_seq128(seqs[i]);
+        s_mm.append_packed(bytes.data(), bytes.size(), (uint32_t)seqs[i].size(), rle_len, 30.0f, 0, false, h, 0, wq);
+        s_pr.append_packed(bytes.data(), bytes.size(), (uint32_t)seqs[i].size(), rle_len, 30.0f, 0, false, h, 0, wq);
+    }
+    if (!s_mm.finalize_and_mmap(true) || !s_pr.finalize_and_mmap(true)) return false;
+    if (s_mm.is_streaming() || !s_pr.is_streaming() || s_mm.size() != s_pr.size()) return false;
+    for (uint32_t rid = 0; rid < s_mm.size(); ++rid) {
+        if (!s_mm.same_seq_packed(rid, s_pr, rid) || !s_pr.same_seq_packed(rid, s_mm, rid)) return false;
+        std::string a, b, ra, rb;
+        s_mm.decode_seq(rid, a); s_pr.decode_seq(rid, b); if (a != b) return false;
+        s_mm.decode_seq_rc(rid, ra); s_pr.decode_seq_rc(rid, rb); if (ra != rb) return false;
+        carina::RLESeq ea, eb, rea, reb;
+        s_mm.decode_rle(rid, ea); s_pr.decode_rle(rid, eb);
+        if (ea.bases != eb.bases || ea.runs != eb.runs) return false;
+        s_mm.decode_rle_rc(rid, rea); s_pr.decode_rle_rc(rid, reb);
+        if (rea.bases != reb.bases || rea.runs != reb.runs) return false;
+        for (bool rc : {false, true}) {
+            std::vector<uint8_t> qa_buf, qb_buf; const auto qa = s_mm.quality(rid, rc, qa_buf), qb = s_pr.quality(rid, rc, qb_buf);
+            if (qa.n != qb.n || qa.bytes() != qb.bytes()) return false;
+            for (size_t t = 0; t < qa.n; ++t) if (qa[t] != qb[t]) return false;
+        }
+    }
+    carina_ext::PackedReadStore s_cp;
+    if (!s_cp.open_for_write(p_cp, true)) return false;
+    for (uint32_t rid = 0; rid < s_pr.size(); ++rid) s_cp.append_read(s_pr, rid);
+    if (!s_cp.finalize_and_mmap(false)) return false;
+    for (uint32_t rid = 0; rid < s_mm.size(); ++rid) {
+        if (!s_cp.same_seq_packed(rid, s_mm, rid)) return false;
+        std::vector<uint8_t> qa_buf2, qc_buf2; const auto qa = s_mm.quality(rid, false, qa_buf2), qc = s_cp.quality(rid, false, qc_buf2);
+        if (qa.n != qc.n || qa.bytes() != qc.bytes()) return false;
+        for (size_t t = 0; t < qa.n; ++t) if (qa[t] != qc[t]) return false;
+    }
+    std::cout << "[test_packed_read_store_mmap_vs_pread_bit_exact] -> PASS\n";
+    return true;
+}
+
 int main(int argc, char** argv) {
     { const char* tmp = std::getenv("CARINA_TEST_TMP"); if (!test_unconfirmed_ends_are_cut(tmp && tmp[0] ? tmp : ".")) return 1; }
     if (!test_edit_distance_is_exact()) return 1;
@@ -2396,5 +2542,5 @@ int main(int argc, char** argv) {
                   << " ok=" << (int)ok_str_collapse << " -> " << (ok_str_collapse ? "PASS" : "FAIL") << "\n";
     }
 
-    return (ok_pieces && ok1 && ok2 && ok_drop && ok_short && ok_poa && ok_dip && ok_shadow && ok_same_dup && ok_flip2 && ok_lowcov && ok_tie3 && ok_per_read && ok_unif && ok_rc_sym && ok_decoy && ok_rbud && ok_rec_post && ok_compact && ok_nsplit && ok_spec && ok_poa_rc && ok_mem && ok_yak && ok_spec_par && ok_cl && ok_poa_m3 && ok_hp_6d && ok_poa_unequal && ok_poa_hp2_10v14 && ok_ovl_evict && ok_span_cont && ok_circ_pol && ok_str_collapse) ? 0 : 1;
+    return (ok_pieces && ok1 && ok2 && ok_drop && ok_short && ok_poa && ok_dip && ok_shadow && ok_same_dup && ok_flip2 && ok_lowcov && ok_tie3 && ok_per_read && ok_unif && ok_rc_sym && ok_decoy && ok_rbud && ok_rec_post && ok_compact && ok_nsplit && ok_spec && ok_poa_rc && ok_mem && ok_yak && ok_spec_par && ok_cl && ok_poa_m3 && ok_hp_6d && ok_poa_unequal && ok_poa_hp2_10v14 && ok_ovl_evict && ok_span_cont && ok_circ_pol && ok_str_collapse && test_packed_read_store_mmap_vs_pread_bit_exact() && test_shown_versions_kLongest48_and_bg_diff_mol_llr()) ? 0 : 1;
 }

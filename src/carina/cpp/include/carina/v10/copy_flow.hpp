@@ -923,6 +923,7 @@ public:
         if (best.depth > 0.0) solve_apart(best);
         const std::vector<int32_t> open = open_ends(best.walks);
         best.walks.n_ends = std::accumulate(open.begin(), open.end(), int64_t{0});
+        carina::trim_heap();
         return best;
     }
     // Is anything known already, then at the finest scale that there can be.

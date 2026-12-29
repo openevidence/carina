@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <unordered_set>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -2786,38 +2787,172 @@ struct StrainArms {
     struct Fork { uint32_t more = kNone, less = kNone, sink = kNone; };
     std::vector<Fork> at;
     size_t n = 0; // each is there twice, once on either strand
+    bool global_strain = false;
+    double theta = 1.0;
+    double d_mode = 0.0;
+    size_t max_unspanned_spacer = 0;
 
     bool has(uint32_t d) const { return at[d].sink != kNone; }
+    // Exact 3-way Poisson Bayes minor-strain classification (0 magic constants):
+    // cb is closer to theta * ca than BOTH major rate ca AND 1-read sequencing-error floor 1.0!
+    bool is_minor_rate(double ca, double cb) const noexcept {
+        if (!(global_strain && theta > 0.0 && theta < 1.0 && ca > 0.0 && cb > 0.0)) return false;
+        const double lam_m = theta * ca;
+        if (!(lam_m > 1.0)) return false;
+        const bool below_major = cb * (-std::log(theta)) < ca * (1.0 - theta);
+        const bool above_error = cb * std::log(lam_m) > (lam_m - 1.0);
+        return below_major && above_error;
+    }
+    bool is_single_copy(double c) const noexcept {
+        return !(d_mode > 0.0) || (c * std::log(2.0) < d_mode);
+    }
 };
-inline StrainArms find_strain_arms(const BidirectedGraph& G, double words_per_read) {
+inline StrainArms find_strain_arms(const BidirectedGraph& G, double words_per_read, const std::vector<double>* exact_cov = nullptr, double span_ref = 0.0) {
     const size_t D = 2 * G.n_unitigs(), ov = static_cast<size_t>(G.k - 1);
+    auto cov_of = [&](uint32_t d) noexcept -> double {
+        return exact_cov ? (*exact_cov)[d >> 1] : static_cast<double>(G.cov_dir(d));
+    };
     StrainArms arms;
     arms.at.resize(D);
     for (size_t s = 0; s < D; ++s) {
         if (G.out_adj[s].size() != 2) continue;
         uint32_t a = G.out_adj[s][0], b = G.out_adj[s][1];
-        if (G.in_adj[a].size() != 1 || G.out_adj[a].size() != 1 || G.in_adj[b].size() != 1 || G.out_adj[b].size() != 1) continue;
+        if (G.in_adj[a].size() != 1 || G.in_adj[b].size() != 1 || G.out_adj[a].size() != 1 || G.out_adj[b].size() != 1) continue;
         const uint32_t sink = G.out_adj[a][0];
         if (G.out_adj[b][0] != sink || G.in_adj[sink].size() != 2) continue;
         const uint32_t us = static_cast<uint32_t>(s >> 1), ut = sink >> 1;
         if ((a >> 1) == (b >> 1) || us == ut || us == (a >> 1) || us == (b >> 1) || ut == (a >> 1) || ut == (b >> 1)) continue;
-        // However long they are: where the strains differ more often than once in k bases, one arm holds several differences.
         if (!similar_bubble_seqs(G.seq_dir(a), G.seq_dir(b), 0.12)) continue;
-        if (G.cov_dir(b) > G.cov_dir(a)) std::swap(a, b);
+        const double ca = cov_of(a), cb = cov_of(b);
+        if (cb > ca || (cb == ca && G.seq_dir(b) < G.seq_dir(a))) std::swap(a, b);
         arms.at[s] = {a, b, sink};
         ++arms.n;
     }
-    // Where another way joins the sequence beside a fork, that is a repeat.
     auto plain_beyond = [&](uint32_t d) { return G.out_adj[d].size() <= 1 || arms.has(d); };
-    auto places = [&](uint32_t d) { return static_cast<double>(G.len_dir(d) - ov); };
-    auto reads = [&](uint32_t d) { return std::max(1e-9, G.cov_dir(d) * places(d) / words_per_read); };
+    auto places = [&](uint32_t d) { return std::max(1.0, static_cast<double>(G.len_dir(d)) - static_cast<double>(ov)); };
+    auto reads = [&](uint32_t d) { return std::max(1e-9, cov_of(d) * places(d) / std::max(1.0, words_per_read)); };
+
+    // Estimate single-copy modal backbone depth D_mode (length-weighted median of unitig coverages)
+    // and total single-copy backbone length L_1x (exact Poi(D_mode) vs Poi(2*D_mode) crossover: c*log(2) < D_mode).
+    double l_1x = 0.0;
+    {
+        std::vector<std::pair<double, double>> cov_len;
+        cov_len.reserve(G.n_unitigs());
+        double tot_l = 0.0;
+        for (size_t u = 0; u < G.n_unitigs(); ++u) {
+            const double l = std::max(1.0, static_cast<double>(G.unitigs[u].seq.size()) - static_cast<double>(ov));
+            const double c = exact_cov ? (*exact_cov)[u] : static_cast<double>(G.unitigs[u].cov);
+            if (c > 0.0) { cov_len.push_back({c, l}); tot_l += l; }
+        }
+        if (!cov_len.empty() && tot_l > 0.0) {
+            std::sort(cov_len.begin(), cov_len.end());
+            double acc = 0.0;
+            for (const auto& [c, l] : cov_len) {
+                acc += l;
+                if (acc * 2.0 >= tot_l) { arms.d_mode = c; break; }
+            }
+            for (const auto& [c, l] : cov_len) {
+                if (arms.is_single_copy(c)) l_1x += l;
+            }
+        }
+        if (l_1x < 1.0) l_1x = std::max(1.0, tot_l);
+    }
+
+    // Canonical unconstrained 1-parameter global folded-Binomial mixture BIC test over theta in (0, 1):
+    // Strictly on SINGLE-COPY Kirchhoff bubbles (c_flank * log(2) < D_mode && (ca+cb) * log(2) < D_mode),
+    // rejecting multi-copy repeat/rRNA diverged copies on single isolates (0 magic constants!).
+    struct BubObs { double ra, rb, pa, pb, ell0; };
+    std::vector<BubObs> clean_bubs;
+    for (uint32_t s = 0; s < D; ++s) {
+        if (!arms.has(s) || s > (arms.at[s].sink ^ 1U)) continue;
+        if (!plain_beyond(s ^ 1U) || !plain_beyond(arms.at[s].sink)) continue;
+        const uint32_t a = arms.at[s].more, b = arms.at[s].less, sink = arms.at[s].sink;
+        const double ca = cov_of(a), cb = cov_of(b);
+        const double d_flank = 0.5 * (cov_of(s) + cov_of(sink));
+        if (!arms.is_single_copy(d_flank) || !arms.is_single_copy(ca + cb)) continue;
+        const double ra = reads(a), rb = reads(b), pa = places(a), pb = places(b);
+        const double p0 = pa / (pa + pb), q0 = 1.0 - p0;
+        const double x0 = ra * std::log(p0) + rb * std::log(q0);
+        const double y0 = ra * std::log(q0) + rb * std::log(p0);
+        const double ell0 = std::max(x0, y0) + std::log1p(std::exp(-std::abs(x0 - y0)));
+        clean_bubs.push_back({ra, rb, pa, pb, ell0});
+    }
+    if (clean_bubs.size() >= 2u) {
+        auto eval_ll = [&](double th) -> double {
+            double ll = 0.0;
+            for (const auto& bo : clean_bubs) {
+                const double q1 = (th * bo.pb) / (bo.pa + th * bo.pb), p1 = 1.0 - q1;
+                const double x1 = bo.ra * std::log(p1) + bo.rb * std::log(q1);
+                const double y1 = bo.ra * std::log(q1) + bo.rb * std::log(p1);
+                ll += (std::max(x1, y1) + std::log1p(std::exp(-std::abs(x1 - y1)))) - bo.ell0;
+            }
+            return ll;
+        };
+        const double inv_phi = 0.6180339887498949;
+        double lo = std::log(1e-4), hi = 0.0;
+        double c = hi - inv_phi * (hi - lo), d = lo + inv_phi * (hi - lo);
+        double fc = eval_ll(std::exp(c)), fd = eval_ll(std::exp(d));
+        for (int it = 0; it < 40; ++it) {
+            if (fc < fd) { lo = c; c = d; fc = fd; d = lo + inv_phi * (hi - lo); fd = eval_ll(std::exp(d)); }
+            else         { hi = d; d = c; fd = fc; c = hi - inv_phi * (hi - lo); fc = eval_ll(std::exp(c)); }
+        }
+        const double best_th = std::exp(0.5 * (lo + hi));
+        const double best_ll = eval_ll(best_th);
+        size_t n_favor = 0;
+        double ll_vs_err = 0.0;
+        std::vector<double> rbs;
+        rbs.reserve(clean_bubs.size());
+        for (const auto& bo : clean_bubs) {
+            const double q1 = (best_th * bo.pb) / (bo.pa + best_th * bo.pb), p1 = 1.0 - q1;
+            const double x1 = bo.ra * std::log(p1) + bo.rb * std::log(q1);
+            const double y1 = bo.ra * std::log(q1) + bo.rb * std::log(p1);
+            if ((std::max(x1, y1) + std::log1p(std::exp(-std::abs(x1 - y1)))) > bo.ell0) ++n_favor;
+            // Exact Poisson LLR of minor reads rb under H_strain(lam_m) vs 1-read error floor H_err(1.0)
+            const double lam_m = std::max(1e-9, best_th * bo.ra * (bo.pb / bo.pa));
+            ll_vs_err += bo.rb * std::log(lam_m) - (lam_m - 1.0);
+            rbs.push_back(bo.rb);
+        }
+        std::nth_element(rbs.begin(), rbs.begin() + rbs.size() / 2u, rbs.end());
+        const double med_rb = rbs[rbs.size() / 2u];
+        const double n_c = static_cast<double>(clean_bubs.size());
+        const double bic_bar = 0.5 * (std::log(20.0) + std::log(n_c));
+        // Whole-genome PE-span linkage test (0 magic constants): expected adjacent single-copy bubbles
+        // within one sequencing span_ref (measured insert span or 2*k) must exceed log(20), excluding
+        // single isolates with a handful of isolated sub-clone SNPs!
+        const double eff_span = span_ref > 0.0 ? span_ref : static_cast<double>(2 * G.k);
+        const double expected_linked = n_c * (-std::expm1(-n_c * eff_span / l_1x));
+        if (best_ll > bic_bar && ll_vs_err > bic_bar && 2u * n_favor > clean_bubs.size() &&
+            med_rb > 1.0 && best_th < 1.0 && expected_linked > std::log(20.0)) {
+            arms.global_strain = true;
+            arms.theta = best_th;
+            // Exact 95% exponential quantile of inter-SNP spacing under observed single-copy bubble density
+            arms.max_unspanned_spacer = static_cast<size_t>(std::ceil((l_1x / n_c) * std::log(20.0)));
+        }
+    }
+
     std::vector<uint8_t> told(D, 0);
     for (uint32_t s = 0; s < D; ++s) {
-        if (!arms.has(s) || !plain_beyond(s ^ 1U) || !plain_beyond(arms.at[s].sink)) continue;
+        if (!arms.has(s)) continue;
+        const bool is_plain = plain_beyond(s ^ 1U) && plain_beyond(arms.at[s].sink);
         const uint32_t a = arms.at[s].more, b = arms.at[s].less;
-        const double depth = (reads(a) + reads(b)) / (places(a) + places(b)); // if it is the same on both
-        const double unlike = reads(a) * std::log(reads(a) / (places(a) * depth)) + reads(b) * std::log(reads(b) / (places(b) * depth));
-        told[s] = unlike > std::log(20.0 * 0.5 * static_cast<double>(arms.n));
+        const double ra = reads(a), rb = reads(b), pa = places(a), pb = places(b);
+        if (is_plain) {
+            const double depth = (ra + rb) / (pa + pb);
+            const double unlike = ra * std::log(ra / (pa * depth)) + rb * std::log(rb / (pb * depth));
+            if (unlike > std::log(20.0 * 0.5 * static_cast<double>(arms.n))) told[s] = 1u;
+        }
+        if (arms.global_strain) {
+            const double q1 = (arms.theta * pb) / (pa + arms.theta * pb), p1 = 1.0 - q1;
+            const double sep_llr = (ra * std::log(p1) + rb * std::log(q1)) - (ra * std::log(q1) + rb * std::log(p1));
+            // Exact Bayes MAP (> 1:1 on plain bubbles, > 2:1 on repeat-adjacent bubbles under BIC-certified global strain)
+            if (sep_llr > (is_plain ? 0.0 : std::log(2.0))) told[s] = 1u;
+        }
+    }
+    // Enforce exact strand-twin symmetry
+    for (uint32_t s = 0; s < D; ++s) {
+        if (!arms.has(s)) continue;
+        const uint32_t rev_s = arms.at[s].sink ^ 1U;
+        if (arms.has(rev_s) && (told[s] || told[rev_s])) told[s] = told[rev_s] = 1u;
     }
     for (uint32_t s = 0; s < D; ++s) if (!told[s]) arms.at[s] = {};
     return arms;
@@ -2840,24 +2975,87 @@ inline double mean_words_per_read(const ReadPool& pool, int k) {
 inline std::vector<Unitig> strain_arms_for(const BidirectedGraph& G, int next_k, double words_per_read) {
     const StrainArms arms = find_strain_arms(G, words_per_read);
     std::vector<Unitig> out;
-    for (uint32_t s = 0; s < arms.at.size(); ++s) {
-        if (!arms.has(s) || s > (arms.at[s].sink ^ 1U)) continue;
-        Unitig u;
-        u.seq = with_flanks(G, s, G.seq_dir(arms.at[s].less), arms.at[s].sink, static_cast<size_t>(next_k - G.k));
-        u.cov = G.cov_dir(arms.at[s].less);
-        out.push_back(std::move(u));
+    const size_t ov = static_cast<size_t>(G.k - 1), more = static_cast<size_t>(next_k - G.k);
+    auto chain_next = [&](uint32_t d) noexcept -> bool {
+        return arms.global_strain && arms.has(d) && arms.has(d ^ 1U) &&
+               G.in_adj[d].size() == 2u && G.out_adj[d].size() == 2u &&
+               G.len_dir(d) < ov + more;
+    };
+    std::vector<uint8_t> done_u(G.n_unitigs(), 0u);
+    for (const bool closed : {false, true}) {
+        for (uint32_t first = 0; first < arms.at.size(); ++first) {
+            if (!arms.has(first) || done_u[arms.at[first].less >> 1]) continue;
+            if (!closed && chain_next(first)) continue;
+            std::string run;
+            double cov_sum = 0.0;
+            size_t n_seg = 0;
+            uint32_t s = first;
+            for (;;) {
+                if (s != first) run.append(G.seq_dir(s), ov);
+                const uint32_t l_dir = arms.at[s].less;
+                const std::string arm = G.seq_dir(l_dir);
+                run.append(arm, run.empty() ? 0u : ov);
+                done_u[l_dir >> 1] = 1u;
+                cov_sum += G.cov_dir(l_dir);
+                ++n_seg;
+                const uint32_t sink = arms.at[s].sink;
+                if (chain_next(sink) && !done_u[arms.at[sink].less >> 1]) { s = sink; continue; }
+                Unitig u;
+                u.seq = with_flanks(G, first, run, sink, more);
+                u.cov = static_cast<float>(cov_sum / (double)n_seg);
+                out.push_back(std::move(u));
+                break;
+            }
+        }
+    }
+    if (arms.global_strain) {
+        for (size_t s = 0; s < 2 * G.n_unitigs(); ++s) {
+            if (G.out_adj[s].size() != 2u) continue;
+            uint32_t a = G.out_adj[s][0], b = G.out_adj[s][1];
+            auto is_tip = [&](uint32_t x, uint32_t y) {
+                return (x >> 1) != (s >> 1) && (x >> 1) != (y >> 1) && G.in_adj[x].size() == 1u && G.out_adj[x].empty() && !G.out_adj[y].empty();
+            };
+            if (!is_tip(b, a)) { if (is_tip(a, b)) std::swap(a, b); else continue; }
+            const double ca = G.cov_dir(a), cb = G.cov_dir(b);
+            if (arms.is_minor_rate(ca, cb)) {
+                const std::string left = G.seq_dir(static_cast<uint32_t>(s));
+                const size_t take_l = std::min(more, left.size() - ov);
+                Unitig u;
+                u.seq = canonical_str(left.substr(left.size() - ov - take_l, take_l) + G.seq_dir(b));
+                u.cov = static_cast<float>(cb);
+                out.push_back(std::move(u));
+            }
+        }
     }
     return out;
 }
-// At the end: the deeper arms go on as one sequence, and the others are taken out of the graph and returned, those that
-// reads show to follow each other (`seen_together`) as one, each with something of its flanks if it is shorter than `min_len`.
-template <class Seen>
-inline std::vector<std::string> part_strains(BidirectedGraph& G, size_t min_len, double words_per_read, const Seen& seen_together) {
-    const StrainArms arms = find_strain_arms(G, words_per_read);
+template <class Seen, class Contradicts>
+inline std::vector<std::string> part_strains(
+    BidirectedGraph& G,
+    size_t min_len,
+    double words_per_read,
+    const std::vector<double>* exact_cov,
+    const Seen& seen_together,
+    const Contradicts& contradicts,
+    double span_ref = 0.0
+) {
+    const StrainArms arms = find_strain_arms(G, words_per_read, exact_cov, span_ref);
     std::vector<std::string> apart;
     std::vector<uint8_t> alive(G.n_unitigs(), 1);
-    // Does the arm before `d`, a unitig between two forks, go on as the one after it?
-    auto goes_on = [&](uint32_t d) { return arms.has(d) && arms.has(d ^ 1U) && seen_together(arms.at[d ^ 1U].less ^ 1U, d, arms.at[d].less); };
+    auto goes_on = [&](uint32_t d) {
+        if (!arms.has(d) || !arms.has(d ^ 1U)) return false;
+        const uint32_t less_prev = arms.at[d ^ 1U].less ^ 1U;
+        const uint32_t more_prev = arms.at[d ^ 1U].more ^ 1U;
+        const uint32_t less_next = arms.at[d].less;
+        const uint32_t more_next = arms.at[d].more;
+        if (seen_together(less_prev, d, less_next, more_prev, more_next)) return true;
+        if (arms.global_strain && G.in_adj[d].size() == 2u && G.out_adj[d].size() == 2u &&
+            G.len_dir(d) <= static_cast<size_t>(G.k - 1) + arms.max_unspanned_spacer &&
+            !contradicts(less_prev, d, less_next, more_prev, more_next)) {
+            return true;
+        }
+        return false;
+    };
     auto follow = [&](uint32_t first) {
         std::string run;
         for (uint32_t s = first; ; s = arms.at[s].sink) {
@@ -2866,15 +3064,123 @@ inline std::vector<std::string> part_strains(BidirectedGraph& G, size_t min_len,
             run.append(arm, run.empty() ? 0 : static_cast<size_t>(G.k - 1));
             alive[arms.at[s].less >> 1] = 0;
             const uint32_t sink = arms.at[s].sink;
-            if (goes_on(sink) && alive[arms.at[sink].less >> 1]) continue;
-            apart.push_back(with_flanks(G, first, run, sink, run.size() < min_len ? (min_len - run.size() + 1) / 2 : 0));
-            return;
+            if (!goes_on(sink) || !alive[arms.at[sink].less >> 1]) {
+                apart.push_back(with_flanks(G, first, run, sink, run.size() < min_len ? (min_len - run.size() + 1) / 2 : 0));
+                return;
+            }
         }
     };
-    for (const bool closed : {false, true}) { // from the first of a run; or from any, if it is a circle
+    for (bool closed : {false, true}) {
         for (uint32_t s = 0; s < arms.at.size(); ++s) if (arms.has(s) && alive[arms.at[s].less >> 1] && (closed || !goes_on(s))) follow(s);
     }
     if (!apart.empty()) G.compact(alive);
+
+    if (arms.global_strain && G.n_unitigs() > 0) {
+        const size_t ov = static_cast<size_t>(G.k - 1);
+        for (int pass = 0; pass < 4; ++pass) {
+            std::vector<uint8_t> keep_u(G.n_unitigs(), 1u);
+            size_t detached = 0;
+            for (size_t s = 0; s < 2 * G.n_unitigs(); ++s) {
+                if (!keep_u[s >> 1] || G.out_adj[s].size() != 2u) continue;
+                uint32_t a = G.out_adj[s][0], b = G.out_adj[s][1];
+                auto is_dead_tip = [&](uint32_t x, uint32_t y) {
+                    return keep_u[x >> 1] && keep_u[y >> 1] &&
+                           (x >> 1) != (s >> 1) && (x >> 1) != (y >> 1) &&
+                           G.in_adj[x].size() == 1u && G.out_adj[x].empty() && !G.out_adj[y].empty();
+                };
+                if (!is_dead_tip(b, a)) {
+                    if (is_dead_tip(a, b)) std::swap(a, b);
+                    else continue;
+                }
+                if (arms.is_single_copy(G.cov_dir(static_cast<uint32_t>(s))) && arms.is_minor_rate(G.cov_dir(a), G.cov_dir(b))) {
+                    const std::string left = G.seq_dir(static_cast<uint32_t>(s));
+                    const std::string tip = G.seq_dir(b);
+                    const size_t need = tip.size() < min_len ? (min_len - tip.size()) : 0u;
+                    const size_t take_l = std::min(need, left.size() - ov);
+                    std::string ext = left.substr(left.size() - ov - take_l, take_l) + tip;
+                    if (ext.size() >= min_len) apart.push_back(canonical_str(ext));
+                    keep_u[b >> 1] = 0u;
+                    ++detached;
+                }
+            }
+            if (detached == 0) break;
+            G.compact(keep_u);
+        }
+        // Re-thread newly exposed 1-unitig bubbles cleanly
+        {
+            const StrainArms arms2 = find_strain_arms(G, words_per_read, nullptr, span_ref);
+            if (arms2.n > 0u) {
+                std::vector<uint8_t> alive2(G.n_unitigs(), 1u);
+                auto goes2 = [&](uint32_t d) noexcept -> bool {
+                    return arms2.has(d) && arms2.has(d ^ 1U) && G.in_adj[d].size() == 2u && G.out_adj[d].size() == 2u && G.len_dir(d) <= ov + arms2.max_unspanned_spacer;
+                };
+                bool any2 = false;
+                for (const bool closed : {false, true}) {
+                    for (uint32_t first = 0; first < arms2.at.size(); ++first) {
+                        if (!arms2.has(first) || !alive2[arms2.at[first].less >> 1] || (!closed && goes2(first))) continue;
+                        std::string run;
+                        for (uint32_t s = first; ; ) {
+                            if (s != first) run.append(G.seq_dir(s), ov);
+                            const std::string arm = G.seq_dir(arms2.at[s].less);
+                            run.append(arm, run.empty() ? 0u : ov);
+                            alive2[arms2.at[s].less >> 1] = 0u;
+                            any2 = true;
+                            const uint32_t sink = arms2.at[s].sink;
+                            if (goes2(sink) && alive2[arms2.at[sink].less >> 1]) { s = sink; continue; }
+                            apart.push_back(with_flanks(G, first, run, sink, run.size() < min_len ? (min_len - run.size() + 1u) / 2u : 0u));
+                            break;
+                        }
+                    }
+                }
+                if (any2) G.compact(alive2);
+            }
+        }
+        // Part remaining closed 2-arm minor superbubbles confirmed by exact Poisson Bayes boundary
+        for (int pass = 0; pass < 8 && G.n_unitigs() >= 4u; ++pass) {
+            std::vector<uint8_t> keep_u(G.n_unitigs(), 1u);
+            size_t parted = 0;
+            for (size_t s = 0; s < 2 * G.n_unitigs(); ++s) {
+                if (!keep_u[s >> 1] || G.out_adj[s].size() != 2u) continue;
+                auto trace_linear = [&](uint32_t start_d, std::vector<uint32_t>& path, std::string& seq_out, double& wcov) -> uint32_t {
+                    path.clear(); seq_out.clear();
+                    double cov_bp = 0.0, tot_bp = 0.0;
+                    uint32_t cur = start_d;
+                    for (int hop = 0; hop < 4; ++hop) {
+                        if (!keep_u[cur >> 1] || G.in_adj[cur].size() != 1u || G.out_adj[cur].size() != 1u) return StrainArms::kNone;
+                        for (uint32_t prev : path) if ((prev >> 1) == (cur >> 1)) return StrainArms::kNone;
+                        path.push_back(cur);
+                        const std::string us = G.seq_dir(cur);
+                        seq_out.append(us, seq_out.empty() ? 0u : ov);
+                        const double bp = std::max(1.0, (double)us.size() - (double)ov);
+                        cov_bp += (double)G.cov_dir(cur) * bp;
+                        tot_bp += bp;
+                        const uint32_t nxt = G.out_adj[cur][0];
+                        if (G.in_adj[nxt].size() == 2u) { wcov = cov_bp / tot_bp; return nxt; }
+                        cur = nxt;
+                    }
+                    return StrainArms::kNone;
+                };
+                std::vector<uint32_t> pa, pb;
+                std::string sa, sb;
+                double ca = 0.0, cb = 0.0;
+                const uint32_t sink_a = trace_linear(G.out_adj[s][0], pa, sa, ca);
+                const uint32_t sink_b = trace_linear(G.out_adj[s][1], pb, sb, cb);
+                if (sink_a == StrainArms::kNone || sink_a != sink_b || (sink_a >> 1) == (s >> 1) || !keep_u[sink_a >> 1]) continue;
+                bool disj = true;
+                for (uint32_t x : pa) for (uint32_t y : pb) if ((x >> 1) == (y >> 1)) disj = false;
+                if (!disj || !similar_bubble_seqs(sa, sb, 0.12)) continue;
+                if (cb > ca || (cb == ca && sb < sa)) { std::swap(pa, pb); std::swap(sa, sb); std::swap(ca, cb); }
+                if (arms.is_minor_rate(ca, cb)) {
+                    const size_t more = sb.size() < min_len ? (min_len - sb.size() + 1u) / 2u : 0u;
+                    apart.push_back(with_flanks(G, static_cast<uint32_t>(s), sb, sink_a, more));
+                    for (uint32_t y : pb) keep_u[y >> 1] = 0u;
+                    ++parted;
+                }
+            }
+            if (parted == 0) break;
+            G.compact(keep_u);
+        }
+    }
     return apart;
 }
 
@@ -2899,6 +3205,7 @@ inline ContigResult resolve_repeats_expander(
     std::vector<std::array<uint32_t, 3>> sr_triples;
     std::vector<uint64_t> unitig_kmer_hits;
     map_reads_to_graph(pool, G, n_threads, hits, sr_triples, unitig_kmer_hits);
+    bool used_sup_cov = false;
     if (super_pool != nullptr && super_pool->n_reads() > 0) {
         std::vector<ReadHit> sup_hits;
         std::vector<std::array<uint32_t, 3>> sup_triples;
@@ -2909,7 +3216,7 @@ inline ContigResult resolve_repeats_expander(
         uint64_t tot_orig_km = 0, tot_sup_km = 0;
         for (uint64_t x : unitig_kmer_hits) tot_orig_km += x;
         for (uint64_t x : sup_km_hits) tot_sup_km += x;
-        if (tot_sup_km > tot_orig_km) unitig_kmer_hits.swap(sup_km_hits);
+        if (tot_sup_km > tot_orig_km) { unitig_kmer_hits.swap(sup_km_hits); used_sup_cov = true; }
         // If this is the post-bubble-collapse final pass, release super_pool immediately before mate_links allocate!
         if (!allow_linkage_collapse) {
             std::vector<uint8_t>().swap(super_pool->bases);
@@ -3097,12 +3404,74 @@ inline ContigResult resolve_repeats_expander(
         size_t span_lim = ins.valid
             ? static_cast<size_t>(std::ceil(ins.mu + 2.5 * ins.sigma))
             : static_cast<size_t>(std::max(300, 3 * k));
-        const std::vector<std::string> strain = part_strains(G, static_cast<size_t>(std::max(200, k + 1)), mean_words_per_read(pool, k),
-            [&](uint32_t before, uint32_t between, uint32_t after) { return query_sr_triple(before, between, after) >= 2; });
+        const double eff_wpr = (used_sup_cov && super_pool != nullptr && super_pool->n_reads() > 0)
+            ? mean_words_per_read(*super_pool, k)
+            : mean_words_per_read(pool, k);
+        auto sr_or_pe_links = [&](uint32_t before, uint32_t between, uint32_t after, uint32_t more_bef, uint32_t more_aft) {
+            const uint32_t c_ll = query_sr_triple(before, between, after);
+            const uint32_t c_lm = query_sr_triple(before, between, more_aft);
+            const uint32_t c_ml = query_sr_triple(more_bef, between, after);
+            if (c_ll >= 2u || (c_ll >= 1u && c_lm == 0u && c_ml == 0u)) return true;
+            if (ins.valid) {
+                const int32_t dist = static_cast<int32_t>(G.len_dir(between)) - 2 * ov;
+                const int pe_ll = count_concordant(before, after, dist);
+                const int pe_lm = count_concordant(before, more_aft, dist);
+                const int pe_ml = count_concordant(more_bef, after, dist);
+                if (pe_ll >= 2 && pe_lm == 0 && pe_ml == 0) return true;
+            }
+            return false;
+        };
+        auto sr_or_pe_contra = [&](uint32_t before, uint32_t between, uint32_t after, uint32_t more_bef, uint32_t more_aft) {
+            if (query_sr_triple(before, between, more_aft) > query_sr_triple(before, between, after)) return true;
+            if (query_sr_triple(more_bef, between, after) > query_sr_triple(before, between, after)) return true;
+            if (ins.valid) {
+                const int32_t dist = static_cast<int32_t>(G.len_dir(between)) - 2 * ov;
+                const int pe_ll = count_concordant(before, after, dist);
+                if (count_concordant(before, more_aft, dist) > pe_ll + 1) return true;
+                if (count_concordant(more_bef, after, dist) > pe_ll + 1) return true;
+            }
+            return false;
+        };
+        std::vector<std::string> strain = part_strains(G, static_cast<size_t>(std::max(200, k + 1)), eff_wpr, &kmer_cov,
+                                                       sr_or_pe_links, sr_or_pe_contra, static_cast<double>(span_lim));
         if (collapse_unphasable_bubbles(G, span_lim) > 0 || !strain.empty()) {
             res = resolve_repeats_expander(pool, std::move(G), n_threads, false, super_pool);
-            res.contigs.insert(res.contigs.end(), strain.begin(), strain.end());
+            if (!strain.empty() && !res.contigs.empty() && k >= 31) {
+                // Exact 100% canonical 31-mer subset dedup (zero heuristic thresholds!)
+                constexpr size_t kd = 31u;
+                constexpr uint64_t km = (1ULL << 62) - 1ULL;
+                std::unordered_set<uint64_t> covered;
+                size_t tot_k = 0;
+                for (const auto& c : res.contigs) tot_k += c.size();
+                covered.reserve(tot_k);
+                auto hash31_all = [&](const std::string& s, bool insert_mode) -> bool {
+                    if (s.size() < kd) return true;
+                    uint64_t f = 0, r = 0;
+                    for (size_t i = 0; i < s.size(); ++i) {
+                        const uint64_t b = static_cast<uint64_t>(char_to_base(s[i])) & 3ULL;
+                        f = ((f << 2) | b) & km;
+                        r = (r >> 2) | ((3ULL - b) << 60);
+                        if (i + 1u >= kd) {
+                            const uint64_t h = carina::splitmix64(std::min(f, r));
+                            if (insert_mode) covered.insert(h);
+                            else if (covered.find(h) == covered.end()) return false;
+                        }
+                    }
+                    return true;
+                };
+                for (const auto& c : res.contigs) hash31_all(c, true);
+                sort_contigs(strain);
+                for (const auto& c : strain) {
+                    if (!hash31_all(c, false)) {
+                        res.contigs.push_back(c);
+                        hash31_all(c, true);
+                    }
+                }
+            } else {
+                res.contigs.insert(res.contigs.end(), strain.begin(), strain.end());
+            }
             sort_contigs(res.contigs);
+            carina::trim_heap();
             return res;
         }
         if (super_pool != nullptr) {
@@ -4456,8 +4825,43 @@ inline ContigResult resolve_repeats_expander(
     }
 
     for (const auto& pc : pieces) res.contigs.push_back(canonical_str(pc.seq));
-    for (size_t u = 0; u < U; ++u) {
-        if (!unitig_used[u]) res.contigs.push_back(canonical_str(G.unitigs[u].seq));
+    // Exact 100% canonical 31-mer subset dedup of unplaced repeat shards already bridged into `pieces`
+    {
+        bool need_unplaced = false;
+        for (size_t u = 0; u < U; ++u) if (!unitig_used[u]) { need_unplaced = true; break; }
+        if (need_unplaced && !res.contigs.empty() && k >= 31) {
+            constexpr size_t kd = 31u;
+            constexpr uint64_t km = (1ULL << 62) - 1ULL;
+            std::unordered_set<uint64_t> pc_kmers;
+            size_t tot_b = 0;
+            for (const auto& s : res.contigs) tot_b += s.size();
+            pc_kmers.reserve(tot_b);
+            auto scan31 = [&](const std::string& s, bool ins_mode) -> bool {
+                if (s.size() < kd) return true;
+                uint64_t f = 0, r = 0;
+                for (size_t i = 0; i < s.size(); ++i) {
+                    const uint64_t b = static_cast<uint64_t>(char_to_base(s[i])) & 3ULL;
+                    f = ((f << 2) | b) & km;
+                    r = (r >> 2) | ((3ULL - b) << 60);
+                    if (i + 1u >= kd) {
+                        const uint64_t h = carina::splitmix64(std::min(f, r));
+                        if (ins_mode) pc_kmers.insert(h);
+                        else if (pc_kmers.find(h) == pc_kmers.end()) return false;
+                    }
+                }
+                return true;
+            };
+            for (const auto& s : res.contigs) scan31(s, true);
+            for (size_t u = 0; u < U; ++u) {
+                if (!unitig_used[u] && !scan31(G.unitigs[u].seq, false)) {
+                    std::string cu = canonical_str(G.unitigs[u].seq);
+                    scan31(cu, true);
+                    res.contigs.push_back(std::move(cu));
+                }
+            }
+        } else {
+            for (size_t u = 0; u < U; ++u) if (!unitig_used[u]) res.contigs.push_back(canonical_str(G.unitigs[u].seq));
+        }
     }
 
     const size_t min_emit_len = static_cast<size_t>(std::max(200, k + 1));
@@ -4467,6 +4871,40 @@ inline ContigResult resolve_repeats_expander(
     if (!filtered.empty()) res.contigs = std::move(filtered);
 
     sort_contigs(res.contigs);
+    if (allow_linkage_collapse && res.contigs.size() > 1u && k >= 31) {
+        // Exact 100% lossless canonical 31-mer subset deduplication (longest-first):
+        // drops ONLY redundant repeat/gap-closure shards whose 31-mers are 100% already in longer contigs!
+        constexpr size_t kd = 31u;
+        constexpr uint64_t km = (1ULL << 62) - 1ULL;
+        size_t tot_b = 0;
+        for (const auto& s : res.contigs) tot_b += s.size();
+        std::unordered_set<uint64_t> cov31;
+        cov31.reserve(tot_b);
+        auto scan31 = [&](const std::string& s, bool ins_m) -> bool {
+            if (s.size() < kd) return true;
+            uint64_t f = 0, r = 0;
+            for (size_t i = 0; i < s.size(); ++i) {
+                const uint64_t b = static_cast<uint64_t>(char_to_base(s[i])) & 3ULL;
+                f = ((f << 2) | b) & km;
+                r = (r >> 2) | ((3ULL - b) << 60);
+                if (i + 1u >= kd) {
+                    const uint64_t h = carina::splitmix64(std::min(f, r));
+                    if (ins_m) cov31.insert(h);
+                    else if (cov31.find(h) == cov31.end()) return false;
+                }
+            }
+            return true;
+        };
+        std::vector<std::string> dedup;
+        dedup.reserve(res.contigs.size());
+        for (auto& s : res.contigs) {
+            if (!scan31(s, false)) {
+                scan31(s, true);
+                dedup.push_back(std::move(s));
+            }
+        }
+        res.contigs = std::move(dedup);
+    }
     return res;
 }
 
@@ -4574,7 +5012,7 @@ inline int assemble_short_multik(
         uint32_t min_solid_k = (ri == 0) ? sp.min_solid_k0 : ((k > static_cast<int>(sp.l_p50)) ? 2U : 1U);
         float cov_scale = (ri == 0) ? 1.0f : static_cast<float>(sp.avail_k[ri] / std::max(1.0, sp.avail_k[ri - 1]));
 
-        const double words = detail::mean_words_per_read(pool, k), reads_per_word = (words + k - 1) / words;
+        const double words = detail::mean_words_per_read(cur_pool, k), reads_per_word = (words + k - 1) / words;
 
         if (ri > 0 && !prev_unitigs.empty()) {
             clean_spans = detail::find_clean_read_spans(cur_pool, prev_unitigs, prev_k, k, n_threads);

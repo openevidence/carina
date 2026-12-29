@@ -3,6 +3,9 @@
 #include "carina/common.hpp"
 #include "carina/v10/edit_band.hpp"
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -143,7 +146,47 @@ static inline void pol_gotoh_row(
     const int32_t* __restrict base, const int32_t* __restrict run, int32_t ca, int32_t ra, int n,
     int32_t* __restrict m1, int32_t* __restrict d1, uint8_t* __restrict bt
 ) {
-    for (int k = 0; k < n; ++k) {
+    int k = 0;
+#if defined(__AVX2__)
+    const __m256i v_ca = _mm256_set1_epi32(ca);
+    const __m256i v_ra = _mm256_set1_epi32(ra);
+    const __m256i v_go = _mm256_set1_epi32(PolGotohScratch::GO);
+    const __m256i v_ge = _mm256_set1_epi32(PolGotohScratch::GE);
+    const __m256i v_mis = _mm256_set1_epi32(PolGotohScratch::MIS);
+    const __m256i v_two = _mm256_set1_epi32(2);
+    const __m256i v_four = _mm256_set1_epi32(4);
+    const __m256i v_one = _mm256_set1_epi32(1);
+    for (; k + 8 <= n; k += 8) {
+        const __m256i vm0 = _mm256_loadu_si256((const __m256i*)(m0 + k));
+        const __m256i vd0 = _mm256_loadu_si256((const __m256i*)(d0 + k));
+        const __m256i vi0 = _mm256_loadu_si256((const __m256i*)(i0 + k));
+        const __m256i vmd = _mm256_max_epi32(vm0, vd0);
+        const __m256i vmx = _mm256_max_epi32(vmd, vi0);
+        const __m256i vb = _mm256_loadu_si256((const __m256i*)(base + k));
+        const __m256i vr = _mm256_loadu_si256((const __m256i*)(run + k));
+        const __m256i vdiff = _mm256_min_epi32(_mm256_abs_epi32(_mm256_sub_epi32(v_ra, vr)), v_two);
+        const __m256i vmat = _mm256_sub_epi32(v_four, vdiff);
+        const __m256i vsc = _mm256_blendv_epi8(v_mis, vmat, _mm256_cmpeq_epi32(vb, v_ca));
+        _mm256_storeu_si256((__m256i*)(m1 + k), _mm256_add_epi32(vmx, vsc));
+
+        const __m256i pm_d = _mm256_and_si256(_mm256_cmpgt_epi32(vd0, vm0), v_one);
+        const __m256i pm = _mm256_blendv_epi8(pm_d, v_two, _mm256_cmpgt_epi32(vi0, vmd));
+
+        const __m256i vm0p = _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(m0 + k + 1)), v_go);
+        const __m256i vd0p = _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(d0 + k + 1)), v_ge);
+        const __m256i vi0p = _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(i0 + k + 1)), v_go);
+        const __m256i vv = _mm256_max_epi32(vm0p, vd0p);
+        _mm256_storeu_si256((__m256i*)(d1 + k), _mm256_max_epi32(vv, vi0p));
+
+        const __m256i pd_d = _mm256_and_si256(_mm256_cmpgt_epi32(vd0p, vm0p), v_one);
+        const __m256i pd = _mm256_blendv_epi8(pd_d, v_two, _mm256_cmpgt_epi32(vi0p, vv));
+        const __m256i vbt32 = _mm256_or_si256(pm, _mm256_slli_epi32(pd, 2));
+        alignas(32) int32_t tmp[8];
+        _mm256_store_si256((__m256i*)tmp, vbt32);
+        for (int z = 0; z < 8; ++z) bt[k + z] = (uint8_t)tmp[z];
+    }
+#endif
+    for (; k < n; ++k) {
         const int32_t md = std::max(m0[k], d0[k]), diff = std::abs(ra - run[k]);
         const int32_t pm = i0[k] > md ? 2 : (d0[k] > m0[k] ? 1 : 0);
         m1[k] = std::max(md, i0[k]) + (base[k] == ca ? 4 - std::min(diff, 2) : PolGotohScratch::MIS);

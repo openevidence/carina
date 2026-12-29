@@ -2146,7 +2146,7 @@ static inline EcStats run_hap_ec(
                         continue;
                     }
                     store.decode_rle(u, RU);
-                    RU.quality = store.quality(u, false);
+                    RU.quality = store.quality(u, false, RU.quality_buf);
                     const int Lu = (int)RU.bases.size();
                     const uint8_t u_thap = store.meta[u].trio_hap;
 
@@ -2248,7 +2248,7 @@ static inline EcStats run_hap_ec(
                         else store.decode_rle(c.v, cur_rv);
 
                         if (align_axes(RU, cur_rv, hits, c.beg, c.end, anc, sp.K, kShortest, pair_err, cur_aln, asc)) {
-                            cur_rv.quality = store.quality(c.v, c.rc != 0u);
+                            cur_rv.quality = store.quality(c.v, c.rc != 0u, cur_rv.quality_buf);
                             cur_aln.v = c.v;
                             cur_aln.rc = c.rc;
                             const int at0 = std::max(0, std::min(cur_aln.u_beg / kTileSize, n_tiles - 1));
@@ -2836,23 +2836,25 @@ static inline bool maybe_poisson_thin_raw_store(
     const std::string& old_raw_path,
     const std::string& thin_path,
     double modal_cov,
-    double solid_q25_cov = -1.0
+    const std::vector<uint32_t>* read_med_cov = nullptr,
+    double solid_q75_cov = -1.0
 ) {
     const uint32_t N = (uint32_t)raw_store.size();
     const double target_cov = 3.0 * (double)HpcIndex::N_SHARDS; // 192x (96x per pore strand; 0 new constants)
-    const double q25_chk = (solid_q25_cov >= 0.0) ? solid_q25_cov : modal_cov;
-    if (N == 0 || !(modal_cov > target_cov * 1.1666666666666667) || !(q25_chk > target_cov * 1.1666666666666667)) return true;
-    const double keep_prob = target_cov / modal_cov;
-    const uint64_t thr = (uint64_t)(keep_prob * 18446744073709551615.0);
-    // Sort kept reads by canonical hash ONLY? No, keeping input read order preserves identical behavior when reads are unshuffled;
-    // wait: splitmix64(ma.h.h1 ^ ma.h.h2) depends strictly on canonical (seq, qual), 100% invariant to 50%-RC!
+    const double q75_chk = (solid_q75_cov >= 0.0) ? solid_q75_cov : modal_cov;
+    if (N == 0 || !(modal_cov > target_cov * 1.1666666666666667) || !(q75_chk > target_cov * 1.1666666666666667)) return true;
+    const bool has_med = (read_med_cov != nullptr && read_med_cov->size() == (size_t)N);
     carina_ext::PackedReadStore dst;
     if (!dst.open_for_write(thin_path, true)) return false;
     size_t kept = 0;
     for (uint32_t u = 0; u < N; ++u) {
         const auto& ma = raw_store.meta[u];
+        // Per-read depth-capped Poisson thinning: p(r) = min(1, target_cov / min(d(r), modal_cov))
+        const double d_u = (has_med && (*read_med_cov)[u] > 0u) ? (double)(*read_med_cov)[u] : modal_cov;
+        const double eff_cov = std::min(d_u, modal_cov);
+        const double keep_prob = (eff_cov <= target_cov) ? 1.0 : (target_cov / eff_cov);
         const uint64_t ch = carina::splitmix64(ma.h.h1 ^ carina::splitmix64(ma.h.h2));
-        if (ch <= thr) {
+        if (keep_prob >= 1.0 || ch <= (uint64_t)(keep_prob * 18446744073709551615.0)) {
             dst.append_read(raw_store, u);
             ++kept;
         }

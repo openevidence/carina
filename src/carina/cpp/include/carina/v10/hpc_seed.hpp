@@ -763,6 +763,8 @@ public:
             // while cleanly demoting >=4-copy segdups and satellites to tier 1).
             uint64_t t0_hi = med_occ * 3ULL + (uint64_t)std::ceil(4.0 * std::sqrt((double)med_occ));
             tier0_max = (uint16_t)std::min<uint64_t>(60000ULL, std::max<uint64_t>(24ULL, t0_hi));
+            if (store.is_streaming()) store.release_page_cache();
+            carina::trim_heap();
             // Monotone posting-list cap: retain all postings up to soft_keep (2x med_occ, matching max_nbs),
             // then deterministically thin higher-copy keys to exactly soft_keep (no step-down).
             soft_keep = std::max<uint64_t>(64ULL, std::min<uint64_t>(256ULL, med_occ * 2ULL));
@@ -849,7 +851,7 @@ public:
         // Only metadata is used while the shards are consumed. No raw seed can
         // contribute more than one posting. Reserve its address space once;
         // only the kept postings are written. Never copy the list just to trim it.
-        store.release_page_cache();
+        if (store.is_streaming()) store.release_page_cache();
         size_t longest = 0;
         for (const auto& m : store.meta) longest = std::max(longest, (size_t)m.rle_len);
         const size_t est_kept = (size_t)((double)total_raw_seeds * std::min(1.0, seen_again * 1.05) + 65536.0);

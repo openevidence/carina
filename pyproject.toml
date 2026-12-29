@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "carina-asm"
-version = "1.3.0"
+version = "1.4.0"
 description = "Zero-tuning, haplotype-resolved de novo genome assembler unifying short, HiFi, and ONT reads"
 readme = "README.md"
 license = "MIT"
