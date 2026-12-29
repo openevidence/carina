@@ -435,7 +435,8 @@ public:
 // =============================================================================
 
 // Every read of a FASTQ, FASTA or BAM file, compressed or not: visit(bases, qualities), until that is false; without qualities where
-// the file has none. False if the file cannot be read, or is damaged as far as it was read.
+// the file has none. False if the file cannot be read, or is damaged as far as it was read: a record that is cut short or out of step, or
+// FASTQ and FASTA in one file.
 template <class Visit>
 static inline bool visit_reads(const std::string& path, const Visit& visit) {
     if (carina::is_bam_file(path)) return carina::visit_bam(path, visit);
@@ -444,25 +445,29 @@ static inline bool visit_reads(const std::string& path, const Visit& visit) {
     gzbuffer(gz, 4 << 20);
     std::vector<char> buf(65536);
     std::string line, seq, plus, qual;
-    bool whole = true, more = true;
+    bool whole = true, more = true, fastq = false;
     while (more && whole && carina::gz_readline(gz, line, buf)) {
         if (line.empty()) continue;
         if (line[0] == '@') {
-            whole = carina::gz_readline(gz, seq, buf) && carina::gz_readline(gz, plus, buf) && carina::gz_readline(gz, qual, buf);
+            fastq = true;
+            whole = carina::gz_readline(gz, seq, buf) && carina::gz_readline(gz, plus, buf) && plus[0] == '+';
+            if (whole) carina::gz_readline(gz, qual, buf); // empty at the end of the file, as it is for a read without bases
+            whole = whole && qual.size() == seq.size();
             if (whole && !seq.empty()) more = visit(std::move(seq), std::move(qual));
             seq.clear();
-        } else if (line[0] == '>') {
+        } else if (line[0] == '>' && !fastq) {
             seq.clear();
-            while (more && carina::gz_readline(gz, line, buf)) {
+            while (more && whole && carina::gz_readline(gz, line, buf)) {
                 if (line.empty()) continue;
+                if (line[0] == '@') { whole = false; continue; }
                 if (line[0] != '>') { seq += line; continue; }
                 if (!seq.empty()) more = visit(std::move(seq), std::string());
                 seq.clear();
             }
-            if (more && !seq.empty()) more = visit(std::move(seq), std::string());
+            if (more && whole && !seq.empty()) more = visit(std::move(seq), std::string());
             break;
         } else {
-            whole = false; // neither format
+            whole = false; // neither format, or not the one the file began with
         }
     }
     if (!more) { gzclose(gz); return true; }

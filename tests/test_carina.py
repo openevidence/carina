@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import struct
@@ -1828,3 +1830,63 @@ def test_multi_low_copy_circular_plasmids_monotone_preserved(tmp_path):
         exp_bp = 100_000 + 40_000 * k
         assert res.n_contigs == exp_n, f"K={k}: expected {exp_n} circles, got {res.n_contigs} (tot={res.total_bp})"
         assert abs(res.total_bp - exp_bp) <= 500, f"K={k}: expected ~{exp_bp} bp, got {res.total_bp}"
+
+
+def _framing_reads(length: int) -> list[tuple[str, str, str]]:
+    rng = np.random.default_rng(7)
+    genome = _rand_dna(rng, 4 * length)
+    return [("r", genome[at : at + length], "@+>I" * (length // 4)) for at in rng.integers(0, 3 * length, 40)]
+
+
+def _fastq(reads) -> str:
+    return "".join(f"@{n}\n{s}\n+\n{q}\n" for n, s, q in reads)
+
+
+def _fasta(reads) -> str:
+    return "".join(f">{n}\n{s}\n" for n, s, _ in reads)
+
+
+def _misframed(reads) -> dict[str, str]:
+    head, (_, s, q), tail = _fastq(reads[:20]), reads[20], _fastq(reads[21:])
+    return {
+        "cut_in_bases": head + f"@r\n{s[:-9]}",
+        "cut_before_qualities": head + f"@r\n{s}\n+\n",
+        "cut_in_qualities": head + f"@r\n{s}\n+\n{q[:-9]}",
+        "no_plus_line": head + f"@r\n{s}\n{q}\n" + tail,
+        "no_header": head + f"{s}\n+\n{q}\n" + tail,
+        "fasta_then_fastq": _fasta(reads[:20]) + tail,
+        "fastq_then_fasta": head + _fasta(reads[20:]),
+        "only_read_cut": "@r\nACGT\n+\nII",
+    }
+
+
+def _run_core(tmp_path: Path, **files: str) -> tuple[subprocess.CompletedProcess, Path]:
+    out = tmp_path / "out.fa"
+    out.unlink(missing_ok=True)
+    cmd = [str(CarinaAssembler(threads=1).core_bin), "--out", str(out), "--threads", "1"]
+    for option, text in files.items():
+        path = tmp_path / (f"{option}.gz" if option == "reads2" else f"{option}.fq")
+        path.write_bytes(gzip.compress(text.encode()) if option == "reads2" else text.encode())
+        cmd += [f"--{option}", str(path)]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=120), out
+
+
+@pytest.mark.parametrize("case", list(_misframed(_framing_reads(200))))
+def test_a_file_that_is_cut_or_out_of_step_is_an_error(tmp_path: Path, case: str) -> None:
+    """No read is dropped in silence, whatever the file is for: no output is written."""
+    short, long = _framing_reads(200), _framing_reads(2000)
+    bad_short, bad_long = _misframed(short)[case], _misframed(long)[case]
+    for files in ({"reads": bad_short}, {"reads": bad_long}, {"reads": _fastq(short), "reads2": bad_short}, {"reads": _fastq(long), "maternal": bad_long}, {"reads": _fastq(long), "ul": bad_long}, {"reads": _fastq(long), "h1": bad_long, "h2": _fastq(long)}):
+        p, out = _run_core(tmp_path, **files)
+        assert p.returncode == 2 and re.search("(?i)cannot (open|read)|corrupt", p.stderr) and not out.exists(), (list(files), p.stderr)
+
+
+@pytest.mark.parametrize("length", [200, 2000])
+def test_ways_to_write_the_same_reads_give_the_same_contigs(tmp_path: Path, length: int) -> None:
+    text = _fastq(_framing_reads(length))
+    contigs = set()
+    for same in (text, text[:-1], text.replace("\n", "\r\n"), text + "\n", text + "@empty\n\n+\n"):
+        p, out = _run_core(tmp_path, reads=same)
+        assert p.returncode == 0, p.stderr
+        contigs.add(out.read_bytes())
+    assert len(contigs) == 1 and len(contigs.pop()) > 100

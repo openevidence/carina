@@ -1,5 +1,6 @@
 // The reader of gzip files against zlib: whatever was packed, however it was packed, and into however many parts it is cut.
 #include "carina/v10/read_files.hpp"
+#include "carina/v10/ul_hic_hooks.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -118,6 +119,27 @@ int main() {
         check(got == std::vector<std::string>{"@r", "ACGT", "", "+", "II"} && in.ok(), "lines");
     }
     {
+        const std::string text = ">a\nACGT\n@b\nACGT\n+\nIIII\n";
+        for (const std::string& s : {text, pack(text, 6, Z_DEFAULT_STRATEGY, 0, 0)}) {
+            store(s);
+            carina::v10::hook_detail::SeqStream in;
+            std::string bases;
+            check(in.open(kFile) && !in.next(bases) && !in.close(), "FASTQ in FASTA for the UL/Hi-C reader");
+            ++n;
+        }
+    }
+    {
+        std::string damaged = pack("@empty\n\n+\n", 6, Z_DEFAULT_STRATEGY, 0, 0);
+        damaged.pop_back();
+        store(damaged);
+        carina::v10::ReadFile in;
+        std::string bases, qualities;
+        check(in.open(kFile, 1), "open truncated gzip");
+        while (in.next(bases, qualities)) {}
+        check(!in.ok(), "truncated gzip with an empty trailing read");
+        ++n;
+    }
+    {
         using Reads = std::vector<std::pair<std::string, std::string>>;
         auto reads_of = [&](const std::string& text, bool& ok) {
             Reads got;
@@ -139,6 +161,9 @@ int main() {
                  {"@a\r\nAC\r\n+\r\nII\r\n", {{"AC", "II"}}, true},
                  {">a\nACG\nT\n\n>b\n>c x\nGG", {{"ACGT", ""}, {"", ""}, {"GG", ""}}, true},
                  {"@a\n\n+\n\n@b\nA\n+\nI\n", {{"", ""}, {"A", "I"}}, true},
+                 {"@empty\n\n+\n", {{"", ""}}, true},
+                 {"@a\nA\n+\nI\n>b\nA\n", {{"A", "I"}}, false},
+                 {">a\nA\n@b\nA\n+\nI\n", {}, false},
                  {"", {}, true},
                  {"\n\n", {}, true},
                  {"@a\nACGT\n+\nIII\n", {}, false}, // a base without a quality

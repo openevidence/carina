@@ -245,6 +245,7 @@ public:
                     has_pending_ = true;
                     break;
                 }
+                if (line_[0] == '@') { err_ = true; return false; } // FASTQ in FASTA
                 seq_out.append(line_);
             }
             if (!has_pending_) eof_ = true;

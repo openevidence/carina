@@ -17,6 +17,7 @@ class ReadFile {
 public:
     bool open(const std::string& path, int n_threads) {
         header_.clear();
+        format_ = 0;
         whole_ = in_.open(path, n_threads);
         bam_ = whole_ && in_.goes_on_with("BAM\1");
         if (bam_) whole_ = begin_bam();
@@ -31,8 +32,14 @@ public:
         while (whole_ && header_.empty()) if (!in_.line(header_)) return false;
         if (!whole_) return false;
         const char format = header_[0];
+        if (format_ == 0) format_ = format;
+        if (format != format_) return whole_ = false;
         if (format == '@') {
-            whole_ = in_.line(bases) && in_.line(header_) && in_.line(qualities) && header_[0] == '+' && qualities.size() == bases.size();
+            whole_ = in_.line(bases) && in_.line(header_) && !header_.empty() && header_[0] == '+';
+            if (whole_) {
+                const bool has_qualities = in_.line(qualities);
+                whole_ = (has_qualities || (bases.empty() && in_.ok())) && qualities.size() == bases.size();
+            }
             header_.clear();
             return whole_;
         }
@@ -41,6 +48,7 @@ public:
         while (whole_ && in_.line(line_)) {
             if (line_.empty()) continue;
             if (line_[0] == '>') { header_.swap(line_); break; }
+            if (line_[0] == '@') { whole_ = false; break; }
             bases += line_;
         }
         return whole_;
@@ -87,6 +95,7 @@ private:
 
     FileStream in_;
     bool whole_ = false, bam_ = false;
+    char format_ = 0;
     std::string header_; // of the next read, if it has been read
     std::string line_;
     std::vector<uint8_t> record_;
