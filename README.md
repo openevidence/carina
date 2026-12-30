@@ -77,3 +77,15 @@ CARINA packs input reads into a disk-backed two-bit store (memory-mapped below 4
 - **Complete inventory of fixed C++ constants:** [Fixed C++ constant inventory](C3_CONSTANT_AUDIT.md)
 - **Citation:** See [CITATION.cff](CITATION.cff)
 - **License:** MIT License (Copyright (c) 2026 Alexander Tarashansky, OpenEvidence)
+
+## Citation
+
+```bibtex
+@software{tarashansky2026carina,
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {CARINA: Zero-Tuning Haplotype-Resolved De Novo Genome Assembler},
+  year    = {2026},
+  url     = {https://github.com/openevidence/carina},
+  note    = {Corresponding author: OpenEvidence}
+}
+```
