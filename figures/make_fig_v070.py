@@ -152,7 +152,7 @@ def main():
                   width=0.88, fs=6.3,
                   top=lambda m, g: rec(m, g)["n50"] if (rec(m, g)["nga50"] or 0) > 1.5 * rec(m, g)["n50"]
                   else max(rec(m, g)["n50"], rec(m, g)["nga50"] or 0))
-    two_level(ax, ["chr20", "chr1 (sealed blind)"], y=-0.075)
+    two_level(ax, ["chr20", "chr1 (blind)"], y=-0.075)
     ax.axvline(1.5, color="#D1D5DB", lw=0.7)
     ymax = max(rec(m, g)["n50"] for m in M4 for g in range(4))
     for (m, g), x in pos.items():
@@ -173,11 +173,11 @@ def main():
     ax.set_ylim(0, max(rec(m, g)["n50"] for m in M4 for g in range(4)) * 1.1)
     fold = [rec("v070", g)["n50"] / rec("v061", g)["n50"] for g in range(4)]
     title(ax, "b", "Chromosome scale: N50 up %.1f\u2013%.1f\u00d7 over v0.6.1 on chr20\n"
-                   "and on sealed blind chr1" % (min(fold), max(fold)))
+                   "and on blind chr1" % (min(fold), max(fold)))
 
     # ---- c: base accuracy
     ax = fig.add_subplot(gs[0, 2])
-    DS = [("c20", "chr20"), ("c1", "chr1 (sealed blind)"), ("wgs", "Whole genome")]
+    DS = [("c20", "chr20"), ("c1", "chr1 (blind)"), ("wgs", "Whole genome")]
     gl6 = ["Hap1", "Hap2"] * 3
     r6 = lambda m, g: R[DS[g // 2][0]][m][g % 2]
     off = {"v061": -0.22, "v070": 0.0, "hifi": 0.22}

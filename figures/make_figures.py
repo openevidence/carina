@@ -381,7 +381,7 @@ def fig2():
     yA = 0.72
     hA = real_block(fig, yA, dev, xlabel=False)
     yB = yA + hA + 0.72
-    panel(fig, 0.1, yB - 0.42, "B", real_title("Sealed holdouts, run once", blind))
+    panel(fig, 0.1, yB - 0.42, "B", real_title("blind holdouts, run once", blind))
     hB = real_block(fig, yB, blind, xlabel=True)
 
     # ---- C: capability matrix (synthetic ground truth)
@@ -455,7 +455,7 @@ def fig3():
     for k, lab in SYN_CASES:
         rowsA.append(("Synthetic stress tests", lab, None, syn_runs(k)))
     for k, sp, reads, acc, src in REAL_CASES:
-        rowsA.append(("Public genomes" if src is DEV else "Sealed holdouts", sp, reads, real_runs(k, src)))
+        rowsA.append(("Public genomes" if src is DEV else "blind holdouts", sp, reads, real_runs(k, src)))
     rh, top = 0.262, 1.08
     xA, wA, xB = 2.2, 2.55, 5.0
     wB = W - 0.2 - xB
