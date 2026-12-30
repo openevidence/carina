@@ -29,7 +29,7 @@ carina assemble --reads reads.fastq.gz --out all.fa --primary pri.fa --hap1 hap1
 
 # Pure Illumina paired-end or hybrid long-plus-short assembly
 carina assemble --reads R1.fastq.gz --reads2 R2.fastq.gz --out short.fa --threads 16
-carina assemble --reads long.fastq.gz --short-reads R1.fastq.gz --short-reads2 R2.fastq.gz --out hybrid.fa --threads 16
+carina assemble --reads long.fastq.gz,R1.fastq.gz,R2.fastq.gz --out hybrid.fa --threads 16
 
 # Check expressed-gene completeness against a Panbiota .pbx single-cell atlas (NumPy only)
 carina pbx-qc assembly.fasta atlas.pbx --transcripts transcripts.fa
@@ -70,6 +70,13 @@ CARINA packs input reads into a disk-backed two-bit store (memory-mapped below 4
 
 - Widened homopolymer modeling (`kLongest = 48`) and per-read depth-capped thinning add 1% to 37% wall time on some paired benchmarks (while yeast Nanopore, *V. cholerae* Illumina PE, and single-flowcell human chr20 Nanopore run faster than before), trading runtime for higher Nanopore base quality, single-contig *L. monocytogenes* completion, improved human phasing, and rare-replicon recovery.
 - Compared with an earlier 62.9 GiB whole-genome run, the 43.2 GiB human Trio assembly improves peak memory, switch rate, wrong-haplotype rate, and finished-genome QV, while primary N50 (90.0 to 73.3 Mb), haplotype-2 NGA50 (66.1 to 60.7 Mb), runtime (3.22 to 3.74 h), and all-MAPQ structural flags (11 to 15) moved back (`hifiasm` retains longer NGA50 at 59.9 / 68.1 Mb).
+
+## Reproduce
+
+```bash
+python3 benchmarks/reproduce.py --quick                  # fast negative-control, invariance, and I/O checks (<60 s)
+python3 benchmarks/reproduce.py --all --data-dir ./data  # download public open datasets and run CARINA + incumbents
+```
 
 ## Documentation, History, & License
 
