@@ -1,18 +1,22 @@
-# CARINA v1.4.0 Mechanical Constant Audit
+# CARINA v1.5.0 Mechanical Constant Audit
 
-Generated mechanically across all C++20 headers and sources under `src/carina/cpp/` (base `v1.3.0` `d69a01ff2820cb5cb1c18daa36bd0592c46ddab3`).
+Generated mechanically across all C++20 headers and sources under `src/carina/cpp/` (base `v1.4.0` `38d1e6b4deb3e0c8c48e3bdd3f571dd56f0ce83b`).
 
-- **Total scanned constant declarations:** `300` named `constexpr` and `static const` declarations (covering all scalar, `unsigned`, `long`, `Wide`, `auto`, comma-split, and `std::array` RFC-1951 Huffman table declarations; `0` line/symbol mismatches, `0` false retirements).
+- **Total scanned constant declarations:** `314` named `constexpr` and `static const` declarations (`0` line/symbol mismatches, `0` new heuristic thresholds or dataset-specific cutoffs).
 - **Wording invariant:** CARINA ships with **zero tuning knobs** (no user-facing algorithmic threshold flags or dataset-specific branches). Fixed structural, bit-layout, memory-tile, and dimensionless statistical constants remaining in `src/` are listed below at their exact `file:line`.
 
-## Notable Changes vs v1.3.0
+## Notable Changes vs v1.4.0
 
-- `src/carina/cpp/include/carina/carina_ext_store.hpp`: added `kStreamStoreBytes = 4 GiB` (`INFRA/TILE`: threshold above which `.2bit` read stores stream via `pread` + `posix_fadvise(POSIX_FADV_DONTNEED)` with zero bit drift, holding full 3.1-Gb human WGS `RssFile` at `0.00 GiB`).
-- `src/carina/cpp/include/carina/v10/read_choice.hpp`: added `kBfWords = 1 << 20` (`8 MiB` L3 minimum) and `kMaxBfWords = 1 << 27` (`1 GiB` maximum) (`INFRA/TILE`: zero-false-negative prefilter sizing for `read_choice::differences`).
-- `src/carina/cpp/include/carina/carina_short_multik.hpp`: added `kd = 31u`, `km = (1ULL << 62) - 1ULL` (`DERIVED`: exact canonical 31-mer bitmask for 100% lossless subset deduplication; zero magic bounds in two-strain PE detection).
-- `src/carina/cpp/include/carina/v10/shown_versions.hpp`: widened `kLongest` from `22` to `48` (`DERIVED`: continuous homopolymer support `3..42` with zero gap at `L = 7..10`; `kLlrScale = 1048576.0` unchanged fixed-point 20-bit LLR accumulator scale).
+- `src/carina/cpp/include/carina/v10/string_graph.hpp`: fixed `part_of_chromosome()` to apply the `0.5 * (s.expected / times)` fallback strictly when `closed == 0.0` (matching its derivation with zero new constants; resolves *S. pombe* 30x Chr II `all.fa` `3.28 -> 4.73 Mb`, `+44.1%`).
+- `src/carina/cpp/include/carina/v10/copy_flow.hpp`: added `kDialCap = 2048u` (`INFRA/TILE`: zero-malloc flat intrusive doubly-linked-list Dial integer-bucket Dijkstra queue with heap fallback above `2048`, 100% mathematically exact min-cost circulation; cuts *D. melanogaster* F1 wall time `657.9 -> 591.6 s` at `7.52 GiB`).
+- `src/carina/cpp/include/carina/carina_ext_store.hpp`: added flat open-addressed `TrioYakFilter` (`kRing = 32` prefetch ring, `INFRA/TILE`; cuts HG002 chr20 Trio wall time `205.1 -> 175.3 s`, `1.17x` faster, lifting 30-core CPU efficiency `68.3% -> 79.1%`).
+- `src/carina/cpp/include/carina/v10/read_choice.hpp`: kept `kBfWords = 1 << 20` (`8 MiB` L3 minimum, dynamically growing up to `1 GiB` with 2-bit register-blocked filter) and dataset-scaled `max_raw_batch` (`8 MiB` to `256 MiB`) (`INFRA/TILE`).
+- `src/carina/cpp/include/carina/v10/ovl_graph.hpp` & `polish.hpp`: upgraded RAII `ShardedSpill` to `kOvlShards = 64` + `16 MiB`-strided `POSIX_FADV_DONTNEED`, and added RAII `kPolShards = 32` 2-shard sliding `VoteMap` spill for `>= 32 GiB` WGS inputs (`INFRA/TILE`, `0`-bit drift).
+- `src/carina/cpp/include/carina/v10/checkpoint.hpp`: added `kMagicEC`, `kMagicOVL`, `kVersion = 2u` (`INFRA/TILE`: binary format headers for digest-verified, deterministic Stage B & Stage C `--checkpoint-dir` resume).
+- `src/carina/cpp/include/carina/v10/hap_ec.hpp`: widened exact Myers wavefront fast path `kFastMaxD = 48` (`INFRA/TILE`).
+- `src/carina/cpp/include/carina/v10/origin.hpp`: added 12-line paralogous segmental-duplication filter (erases non-walk doubleton links between distinct multi-contig allelic blocks `block_sz >= 2`, `0` tuning constants).
 
-## Complete Mechanical Inventory (`300` Declarations at Exact `file:line`)
+## Complete Mechanical Inventory (`314` Declarations at Exact `file:line`)
 
 | File:Line | Symbol | Expression |
 |---|---|---|
@@ -20,21 +24,23 @@ Generated mechanically across all C++20 headers and sources under `src/carina/cp
 | `src/carina/cpp/include/carina/allelic_contigs.hpp:20` | `mask` | `(1ULL << (2 * k)) - 1ULL` |
 | `src/carina/cpp/include/carina/carina_ext_store.hpp:115` | `kBestQuality` | `3u` |
 | `src/carina/cpp/include/carina/carina_ext_store.hpp:143` | `kStreamStoreBytes` | `(size_t{4} << 30)` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:337` | `LUT[4]` | `{'A', 'C', 'G', 'T'}` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:357` | `CLUT[4]` | `{'T', 'G', 'C', 'A'}` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:390` | `page` | `::sysconf(_SC_PAGESIZE)` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:402` | `page` | `::sysconf(_SC_PAGESIZE)` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:612` | `kLongRead` | `605` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:612` | `kShortRead` | `50` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:624` | `kBatchBases` | `64 << 20` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:705` | `FAST_BITS` | `16` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:706` | `FAST_BKTS` | `1ULL << FAST_BITS` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:707` | `FAST_MASK` | `FAST_BKTS - 1ULL` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:729` | `kMaxYakLoadThreads` | `16` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:841` | `HIST_MAX` | `4096` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:932` | `HIST_MAX` | `4096` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:1099` | `kShards` | `256` |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:1135` | `kMost` | `4096` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:355` | `LUT[4]` | `{'A', 'C', 'G', 'T'}` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:375` | `CLUT[4]` | `{'T', 'G', 'C', 'A'}` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:431` | `page` | `::sysconf(_SC_PAGESIZE)` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:443` | `page` | `::sysconf(_SC_PAGESIZE)` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:643` | `kLongRead` | `605` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:643` | `kShortRead` | `50` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:655` | `kBatchBases` | `64 << 20` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:736` | `FAST_BITS` | `16` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:737` | `FAST_BKTS` | `1ULL << FAST_BITS` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:738` | `FAST_MASK` | `FAST_BKTS - 1ULL` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:813` | `kMaxYakLoadThreads` | `64` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:925` | `HIST_MAX` | `4096` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:1017` | `HIST_MAX` | `4096` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:1183` | `kShards` | `256` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:1219` | `kMost` | `4096` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:1394` | `kRing` | `32` |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:1461` | `kRing` | `32` |
 | `src/carina/cpp/include/carina/carina_short_multik.hpp:69` | `BASE_N` | `4` |
 | `src/carina/cpp/include/carina/carina_short_multik.hpp:82` | `LUT[5]` | `{'A', 'C', 'G', 'T', 'N'}` |
 | `src/carina/cpp/include/carina/carina_short_multik.hpp:331` | `N_SHARDS` | `256` |
@@ -68,6 +74,7 @@ Generated mechanically across all C++20 headers and sources under `src/carina/cp
 | `src/carina/cpp/include/carina/common.hpp:516` | `block` | `16` |
 | `src/carina/cpp/include/carina/packed_runs.hpp:18` | `kRunLimit` | `65000u` |
 | `src/carina/cpp/include/carina/packed_runs.hpp:54` | `run_bytes` | `make_run_bytes<Reverse>()` |
+| `src/carina/cpp/include/carina/packed_runs.hpp:86` | `select_runs` | `{}` |
 | `src/carina/cpp/include/carina/packed_runs.hpp:163` | `slack` | `64` |
 | `src/carina/cpp/include/carina/parent_markers.hpp:19` | `bits` | `std::numeric_limits<Word>::digits` |
 | `src/carina/cpp/include/carina/v10/alignment.hpp:134` | `MIS` | `-8` |
@@ -77,31 +84,35 @@ Generated mechanically across all C++20 headers and sources under `src/carina/cp
 | `src/carina/cpp/include/carina/v10/alignment.hpp:242` | `open` | `PolGotohScratch::GE - PolGotohScratch::GO` |
 | `src/carina/cpp/include/carina/v10/alignment.hpp:276` | `NEG` | `-100000000` |
 | `src/carina/cpp/include/carina/v10/alignment.hpp:384` | `kTwoGapThresh` | `2 * ((PolGotohScratch::GE - PolGotohScratch::GO) + (2 - PolGotohScratch::GE))` |
+| `src/carina/cpp/include/carina/v10/checkpoint.hpp:20` | `kMagicEC` | `0x31504B43414E5243ULL` |
+| `src/carina/cpp/include/carina/v10/checkpoint.hpp:21` | `kMagicOVL` | `0x314C564F414E5243ULL` |
+| `src/carina/cpp/include/carina/v10/checkpoint.hpp:22` | `kVersion` | `2u` |
 | `src/carina/cpp/include/carina/v10/contact_information.hpp:158` | `inf` | `std::numeric_limits<uint64_t>::max()` |
-| `src/carina/cpp/include/carina/v10/copy_flow.hpp:87` | `kScaleStep` | `8` |
-| `src/carina/cpp/include/carina/v10/copy_flow.hpp:221` | `kNat` | `67108864.0` |
-| `src/carina/cpp/include/carina/v10/copy_flow.hpp:222` | `kFar` | `Wide(1) << 120` |
-| `src/carina/cpp/include/carina/v10/copy_flow.hpp:761` | `kAny` | `1 << 30` |
-| `src/carina/cpp/include/carina/v10/copy_flow.hpp:795` | `kTieMask` | `65535` |
-| `src/carina/cpp/include/carina/v10/copy_flow.hpp:840` | `kNoLimit` | `1 << 24` |
-| `src/carina/cpp/include/carina/v10/copy_flow.hpp:1143` | `kShortest` | `1e-6` |
-| `src/carina/cpp/include/carina/v10/copy_flow.hpp:1144` | `kApart` | `1` |
-| `src/carina/cpp/include/carina/v10/copy_flow.hpp:1144` | `kInStep` | `2` |
-| `src/carina/cpp/include/carina/v10/copy_flow.hpp:1261` | `kSame` | `1.0 / 64.0` |
+| `src/carina/cpp/include/carina/v10/copy_flow.hpp:88` | `kScaleStep` | `8` |
+| `src/carina/cpp/include/carina/v10/copy_flow.hpp:222` | `kNat` | `67108864.0` |
+| `src/carina/cpp/include/carina/v10/copy_flow.hpp:223` | `kFar` | `Wide(1) << 120` |
+| `src/carina/cpp/include/carina/v10/copy_flow.hpp:358` | `kDialCap` | `2048u` |
+| `src/carina/cpp/include/carina/v10/copy_flow.hpp:841` | `kAny` | `1 << 30` |
+| `src/carina/cpp/include/carina/v10/copy_flow.hpp:875` | `kTieMask` | `65535` |
+| `src/carina/cpp/include/carina/v10/copy_flow.hpp:920` | `kNoLimit` | `1 << 24` |
+| `src/carina/cpp/include/carina/v10/copy_flow.hpp:1225` | `kShortest` | `1e-6` |
+| `src/carina/cpp/include/carina/v10/copy_flow.hpp:1226` | `kApart` | `1` |
+| `src/carina/cpp/include/carina/v10/copy_flow.hpp:1226` | `kInStep` | `2` |
+| `src/carina/cpp/include/carina/v10/copy_flow.hpp:1343` | `kSame` | `1.0 / 64.0` |
 | `src/carina/cpp/include/carina/v10/edit_band.hpp:13` | `width` | `64` |
 | `src/carina/cpp/include/carina/v10/edit_band.hpp:44` | `block` | `sizeof(Word)` |
 | `src/carina/cpp/include/carina/v10/edit_band.hpp:143` | `block` | `6` |
 | `src/carina/cpp/include/carina/v10/edit_band.hpp:144` | `mask` | `(1 << block) - 1` |
-| `src/carina/cpp/include/carina/v10/gfa_io.hpp:25` | `IO_BUF_BYTES` | `1u << 20` |
-| `src/carina/cpp/include/carina/v10/gfa_io.hpp:26` | `FASTA_LINE_WIDTH` | `80u` |
+| `src/carina/cpp/include/carina/v10/gfa_io.hpp:26` | `IO_BUF_BYTES` | `1u << 20` |
+| `src/carina/cpp/include/carina/v10/gfa_io.hpp:27` | `FASTA_LINE_WIDTH` | `80u` |
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:36` | `kWindow` | `32768` |
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:84` | `kAtOnce` | `(size_t)1 << 20` |
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:186` | `kLong` | `0xFF` |
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:198` | `kOrder` | `{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}` |
-| `src/carina/cpp/include/carina/v10/gz_reader.hpp:262` | `kLength` | `{3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258}` |
+| `src/carina/cpp/include/carina/v10/gz_reader.hpp:262` | `kLength` | `{3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 13...` |
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:263` | `kLengthBits` | `{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0}` |
-| `src/carina/cpp/include/carina/v10/gz_reader.hpp:264` | `kDistance` | `{1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577}` |
-| `src/carina/cpp/include/carina/v10/gz_reader.hpp:265` | `kDistanceBits` | `{0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13}` |
+| `src/carina/cpp/include/carina/v10/gz_reader.hpp:264` | `kDistance` | `{1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2...` |
+| `src/carina/cpp/include/carina/v10/gz_reader.hpp:265` | `kDistanceBits` | `{0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13...` |
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:280` | `kAtOnce` | `1 << 16` |
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:394` | `kNone` | `std::numeric_limits<uint64_t>::max()` |
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:395` | `kThreads` | `32` |
@@ -110,26 +121,26 @@ Generated mechanically across all C++20 headers and sources under `src/carina/cp
 | `src/carina/cpp/include/carina/v10/hap_ec.hpp:45` | `kWeightScale` | `1ULL << 24` |
 | `src/carina/cpp/include/carina/v10/hap_ec.hpp:94` | `kBkt` | `256` |
 | `src/carina/cpp/include/carina/v10/hap_ec.hpp:309` | `kBlock` | `32` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:358` | `kXdrop` | `54` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:367` | `kSure` | `64` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:470` | `kSettleMaxD` | `24` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:475` | `kStrideS` | `2 * kSettleMaxD + 6` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:662` | `kMaxBand` | `128` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:666` | `kFastMaxD` | `16` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:669` | `kStride` | `2 * kFastMaxD + 6` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:799` | `kMaxDpChunk` | `1200` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:800` | `kBand` | `36` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:869` | `kMaxChainGap` | `12000` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:965` | `kLookback` | `32` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:1169` | `kNoBase` | `255u` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:1185` | `kLength` | `4u` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:1427` | `kStride` | `256` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:1442` | `kNoBase` | `InfoSiteScratch::kNoBase` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:1964` | `kTileSize` | `2000` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:1987` | `kBatchReads` | `16384u` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:2022` | `kLearnRuns` | `1ULL << 20` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:2055` | `kLearnChunks` | `256u` |
-| `src/carina/cpp/include/carina/v10/hap_ec.hpp:2224` | `kShortest` | `350` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:361` | `kXdrop` | `54` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:370` | `kSure` | `64` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:483` | `kSettleMaxD` | `24` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:488` | `kStrideS` | `2 * kSettleMaxD + 6` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:685` | `kMaxBand` | `128` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:689` | `kFastMaxD` | `48` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:692` | `kStride` | `2 * kFastMaxD + 6` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:822` | `kMaxDpChunk` | `1200` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:823` | `kBand` | `36` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:892` | `kMaxChainGap` | `12000` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:988` | `kLookback` | `32` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:1205` | `kNoBase` | `255u` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:1221` | `kLength` | `4u` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:1463` | `kStride` | `256` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:1478` | `kNoBase` | `InfoSiteScratch::kNoBase` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:2000` | `kTileSize` | `2000` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:2023` | `kBatchReads` | `16384u` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:2058` | `kLearnRuns` | `1ULL << 20` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:2094` | `kLearnChunks` | `256u` |
+| `src/carina/cpp/include/carina/v10/hap_ec.hpp:2264` | `kShortest` | `350` |
 | `src/carina/cpp/include/carina/v10/hpc_seed.hpp:47` | `kMinK` | `15` |
 | `src/carina/cpp/include/carina/v10/hpc_seed.hpp:48` | `kSurvLogBudget` | `0.75` |
 | `src/carina/cpp/include/carina/v10/hpc_seed.hpp:49` | `kEpsFloor` | `1e-6` |
@@ -174,53 +185,57 @@ Generated mechanically across all C++20 headers and sources under `src/carina/cp
 | `src/carina/cpp/include/carina/v10/length_law.hpp:16` | `kSteps` | `8` |
 | `src/carina/cpp/include/carina/v10/length_places.hpp:28` | `kRepeats` | `LengthLaws::kRepeats` |
 | `src/carina/cpp/include/carina/v10/length_places.hpp:29` | `kSteps` | `LengthLaws::kSteps` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:283` | `kResidAlpha` | `0.05` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:284` | `kProtTol` | `60` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:286` | `kMatchLlr` | `0.788` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:287` | `kDiffLlr` | `1.609` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:323` | `kRejected` | `1` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:323` | `kAlong` | `2` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:347` | `kOvlShards` | `16` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:387` | `kFlushVote` | `4096` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:387` | `kFlushCont` | `2048` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:387` | `kFlushDov` | `2048` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:387` | `kFlushList` | `8192` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:1153` | `kDiagMaxContRescuePasses` | `64` |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:1224` | `kSpanTriFuzz` | `16` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:316` | `kResidAlpha` | `0.05` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:317` | `kProtTol` | `60` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:319` | `kMatchLlr` | `0.788` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:320` | `kDiffLlr` | `1.609` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:356` | `kRejected` | `1` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:356` | `kAlong` | `2` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:380` | `kOvlShards` | `64` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:420` | `kFlushVote` | `4096` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:420` | `kFlushCont` | `2048` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:420` | `kFlushDov` | `2048` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:420` | `kFlushList` | `8192` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:1202` | `kDiagMaxContRescuePasses` | `64` |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:1273` | `kSpanTriFuzz` | `16` |
 | `src/carina/cpp/include/carina/v10/phase_solver.hpp:116` | `kOneMinusEps` | `1.0 - 1e-6` |
 | `src/carina/cpp/include/carina/v10/phase_solver.hpp:254` | `kFieldScale` | `16.0` |
 | `src/carina/cpp/include/carina/v10/phase_solver.hpp:255` | `kCouplingScale` | `16.0` |
-| `src/carina/cpp/include/carina/v10/polish.hpp:54` | `kLocK` | `19` |
-| `src/carina/cpp/include/carina/v10/polish.hpp:62` | `kStep` | `7` |
-| `src/carina/cpp/include/carina/v10/polish.hpp:246` | `kWUnit` | `16u` |
-| `src/carina/cpp/include/carina/v10/polish.hpp:247` | `kMaxInsRle` | `128u` |
-| `src/carina/cpp/include/carina/v10/polish.hpp:248` | `kEnough` | `kConsensus * kWUnit` |
-| `src/carina/cpp/include/carina/v10/polish.hpp:249` | `kConfirmed` | `2u` |
+| `src/carina/cpp/include/carina/v10/polish.hpp:59` | `kLocK` | `19` |
+| `src/carina/cpp/include/carina/v10/polish.hpp:67` | `kStep` | `7` |
+| `src/carina/cpp/include/carina/v10/polish.hpp:96` | `kPolShards` | `32` |
+| `src/carina/cpp/include/carina/v10/polish.hpp:362` | `kWUnit` | `16u` |
+| `src/carina/cpp/include/carina/v10/polish.hpp:363` | `kMaxInsRle` | `128u` |
+| `src/carina/cpp/include/carina/v10/polish.hpp:364` | `kEnough` | `kConsensus * kWUnit` |
+| `src/carina/cpp/include/carina/v10/polish.hpp:365` | `kConfirmed` | `2u` |
 | `src/carina/cpp/include/carina/v10/polish_ranges.hpp:19` | `kVoteTile` | `uint32_t{1} << std::numeric_limits<uint16_t>::digits` |
 | `src/carina/cpp/include/carina/v10/polish_ranges.hpp:20` | `kCovShift` | `4u` |
 | `src/carina/cpp/include/carina/v10/read_breaks.hpp:109` | `kOctaves` | `32` |
 | `src/carina/cpp/include/carina/v10/read_choice.hpp:22` | `word_length` | `31` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:35` | `kmask` | `(uint64_t{1} << (2 * word_length)) - 1` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:61` | `k` | `word_length` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:93` | `shard_bits` | `6` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:94` | `shards` | `size_t{1} << shard_bits` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:95` | `width` | `64 - shard_bits` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:96` | `shard_mask` | `(uint64_t{1} << width) - 1` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:101` | `per_line` | `64 / sizeof(uint64_t)` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:106` | `bytes_per_entry` | `sizeof(uint64_t) + 2 * sizeof(Group) / per_line` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:112` | `alone` | `uint64_t{1} << 63` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:176` | `kBfWords` | `size_t{1} << 20` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:177` | `kMaxBfWords` | `size_t{1} << 27` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:207` | `kmask` | `(uint64_t{1} << (2 * word_length)) - 1` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:208` | `top` | `2 * (word_length - 1)` |
-| `src/carina/cpp/include/carina/v10/read_choice.hpp:287` | `starts` | `size_t{1} << 7` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:31` | `kmask` | `(uint64_t{1} << (2 * word_length)) - 1` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:32` | `top` | `2 * (word_length - 1)` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:79` | `k` | `word_length` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:118` | `shard_bits` | `6` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:119` | `shards` | `size_t{1} << shard_bits` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:120` | `width` | `64 - shard_bits` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:121` | `shard_mask` | `(uint64_t{1} << width) - 1` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:126` | `per_line` | `64 / sizeof(uint64_t)` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:131` | `bytes_per_entry` | `sizeof(uint64_t) + 2 * sizeof(Group) / per_line` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:137` | `alone` | `uint64_t{1} << 63` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:201` | `kBfWords` | `size_t{1} << 20` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:202` | `kMaxBfWords` | `size_t{1} << 27` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:235` | `kmask` | `(uint64_t{1} << (2 * word_length)) - 1` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:236` | `top` | `2 * (word_length - 1)` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:315` | `starts` | `size_t{1} << 7` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:353` | `kmask` | `(uint64_t{1} << (2 * word_length)) - 1` |
+| `src/carina/cpp/include/carina/v10/read_choice.hpp:354` | `top` | `2 * (word_length - 1)` |
 | `src/carina/cpp/include/carina/v10/read_consensus.hpp:216` | `kWitness` | `31` |
 | `src/carina/cpp/include/carina/v10/read_consensus.hpp:221` | `kMask` | `(1ULL << (2 * kWitness)) - 1ULL` |
 | `src/carina/cpp/include/carina/v10/read_consensus.hpp:238` | `kK` | `kWitness` |
 | `src/carina/cpp/include/carina/v10/read_consensus.hpp:241` | `kPiece` | `1 << 20` |
-| `src/carina/cpp/include/carina/v10/read_consensus.hpp:428` | `kBloomMaxReadRle` | `32768` |
-| `src/carina/cpp/include/carina/v10/read_consensus.hpp:445` | `kPlaceBloomWords` | `1u << 18` |
-| `src/carina/cpp/include/carina/v10/read_consensus.hpp:446` | `kPlaceBloomMask` | `(uint64_t)(kPlaceBloomWords - 1u)` |
+| `src/carina/cpp/include/carina/v10/read_consensus.hpp:430` | `kBloomMaxReadRle` | `32768` |
+| `src/carina/cpp/include/carina/v10/read_consensus.hpp:447` | `kPlaceBloomWords` | `1u << 18` |
+| `src/carina/cpp/include/carina/v10/read_consensus.hpp:448` | `kPlaceBloomMask` | `(uint64_t)(kPlaceBloomWords - 1u)` |
 | `src/carina/cpp/include/carina/v10/read_errors.hpp:26` | `kBeside` | `3` |
 | `src/carina/cpp/include/carina/v10/read_errors.hpp:27` | `kBases` | `1u << (2 * (2 * kBeside + 1)), kGaps = 1u << (2 * 2 * kBeside)` |
 | `src/carina/cpp/include/carina/v10/read_errors.hpp:28` | `kLost` | `4` |
@@ -245,29 +260,32 @@ Generated mechanically across all C++20 headers and sources under `src/carina/cp
 | `src/carina/cpp/include/carina/v10/run_length.hpp:113` | `kBlock` | `1ULL << 16` |
 | `src/carina/cpp/include/carina/v10/same_place.hpp:78` | `kUnits` | `4096.0` |
 | `src/carina/cpp/include/carina/v10/shown_versions.hpp:107` | `kLongest` | `48` |
-| `src/carina/cpp/include/carina/v10/shown_versions.hpp:202` | `kKinds` | `2` |
-| `src/carina/cpp/include/carina/v10/shown_versions.hpp:274` | `kDetBlocks` | `64u` |
-| `src/carina/cpp/include/carina/v10/shown_versions.hpp:533` | `kLlrScale` | `1048576.0` |
-| `src/carina/cpp/include/carina/v10/shown_versions.hpp:661` | `kLlrScaleF` | `1048576.0` |
-| `src/carina/cpp/include/carina/v10/shown_versions.hpp:914` | `kStray` | `1e-3` |
-| `src/carina/cpp/include/carina/v10/shown_versions.hpp:915` | `kMostVersions` | `8` |
-| `src/carina/cpp/include/carina/v10/shown_versions.hpp:1144` | `kWhole` | `16` |
-| `src/carina/cpp/include/carina/v10/shown_versions.hpp:1375` | `kBeside` | `3` |
-| `src/carina/cpp/include/carina/v10/shown_versions.hpp:1643` | `kDiffSlices` | `64u` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:128` | `kDec[4]` | `{'A', 'C', 'G', 'T'}` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:224` | `kKinds` | `2` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:296` | `kDetBlocks` | `64u` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:297` | `kRcWinCap` | `Difference::kLongest + 2u * (size_t)ReadErrors::kBeside + 16u` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:298` | `kRcSvCap` | `Difference::kLongest + 16u` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:539` | `kLlrScale` | `1048576.0` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:667` | `kLlrScaleF` | `1048576.0` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:920` | `kStray` | `1e-3` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:921` | `kMostVersions` | `8` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:1150` | `kWhole` | `16` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:1381` | `kBeside` | `3` |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:1648` | `kDiffSlices` | `64u` |
 | `src/carina/cpp/include/carina/v10/site_law.hpp:60` | `kMostNats` | `99` |
 | `src/carina/cpp/include/carina/v10/site_law.hpp:66` | `kRuns` | `32` |
 | `src/carina/cpp/include/carina/v10/site_law.hpp:67` | `kKinds` | `2 * (size_t)kRuns` |
-| `src/carina/cpp/include/carina/v10/site_law.hpp:252` | `kLn2` | `0.69314718055994530942` |
-| `src/carina/cpp/include/carina/v10/site_law.hpp:253` | `kLn8` | `2.07944154167983592825` |
-| `src/carina/cpp/include/carina/v10/site_law.hpp:299` | `kFewReads` | `64` |
-| `src/carina/cpp/include/carina/v10/site_law.hpp:317` | `kOrders` | `5.0` |
+| `src/carina/cpp/include/carina/v10/site_law.hpp:253` | `kLn2` | `0.69314718055994530942` |
+| `src/carina/cpp/include/carina/v10/site_law.hpp:254` | `kLn8` | `2.07944154167983592825` |
+| `src/carina/cpp/include/carina/v10/site_law.hpp:300` | `kFewReads` | `64` |
+| `src/carina/cpp/include/carina/v10/site_law.hpp:318` | `kOrders` | `5.0` |
 | `src/carina/cpp/include/carina/v10/splice_layout.hpp:143` | `kProbeLens[3]` | `{49, 31, 19}` |
 | `src/carina/cpp/include/carina/v10/string_graph.hpp:264` | `kHapmerStride` | `4.0` |
 | `src/carina/cpp/include/carina/v10/string_graph.hpp:1146` | `kModalityShrink` | `64.0` |
 | `src/carina/cpp/include/carina/v10/types.hpp:113` | `kResidualEps` | `0.0005` |
 | `src/carina/cpp/include/carina/v10/types.hpp:143` | `BIN_MAGIC` | `0x43563130u` |
 | `src/carina/cpp/include/carina/v10/types.hpp:144` | `BIN_VERSION` | `6u` |
-| `src/carina/cpp/include/carina/v10/types.hpp:323` | `kConsensus` | `3u` |
+| `src/carina/cpp/include/carina/v10/types.hpp:333` | `kConsensus` | `3u` |
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:43` | `GZ_BUF_BYTES` | `1u << 20` |
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:44` | `LINE_BUF_BYTES` | `65536u` |
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:49` | `UL_MIN_K` | `19` |
@@ -308,11 +326,11 @@ Generated mechanically across all C++20 headers and sources under `src/carina/cp
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:86` | `HIC_BATCH_PAIRS` | `16384u` |
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:87` | `HIC_DOM_MIN` | `2` |
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:88` | `HIC_DOM_MULT` | `3` |
-| `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:958` | `OWNER_BITS` | `64u - (2u * HIC_K - HIC_BKT_BITS)` |
-| `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:959` | `OWNER_MASK` | `(uint32_t{1} << OWNER_BITS) - 1u` |
-| `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:1184` | `kMostPlaces` | `uint64_t{1} << 23` |
-| `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:1283` | `INVALID_PAIR` | `std::numeric_limits<uint64_t>::max()` |
+| `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:874` | `OWNER_BITS` | `64u - (2u * HIC_K - HIC_BKT_BITS)` |
+| `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:875` | `OWNER_MASK` | `(uint32_t{1} << OWNER_BITS) - 1u` |
+| `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:1100` | `kMostPlaces` | `uint64_t{1} << 23` |
+| `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:1199` | `INVALID_PAIR` | `std::numeric_limits<uint64_t>::max()` |
 | `src/carina/cpp/include/carina/v10/unphased_joins.hpp:18` | `kAnchor` | `2000` |
 | `src/carina/cpp/include/carina/v10/unphased_joins.hpp:64` | `K` | `40` |
-| `src/carina/cpp/src/main.cpp:87` | `kWord` | `31` |
-| `src/carina/cpp/src/main.cpp:249` | `GEOM_SPAN_BP` | `carina_ext::kLongRead` |
+| `src/carina/cpp/src/main.cpp:91` | `kWord` | `31` |
+| `src/carina/cpp/src/main.cpp:339` | `GEOM_SPAN_BP` | `carina_ext::kLongRead` |

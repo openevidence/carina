@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <zlib.h>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -246,7 +247,9 @@ inline void canonicalize_unitig_links(std::vector<UnitigLink>& links) {
 inline bool write_gfa1(
     const std::string& path,
     const std::vector<GfaSeg>& gfa_segs,
-    const std::vector<GfaLink>& gfa_links
+    const std::vector<GfaLink>& gfa_links,
+    bool noseq = false,
+    const std::vector<GfaAlign>* gfa_aligns = nullptr
 ) {
     FILE* fp = std::fopen(path.c_str(), "wb");
     if (!fp) return false;
@@ -259,21 +262,31 @@ inline bool write_gfa1(
         gfa_detail::FieldView sv{s.seq.data(), s.seq.size()};
         if (!gfa_detail::is_valid_gfa_token(s.name) ||
             !gfa_detail::is_valid_gfa_seq(sv) ||
-            s.depth < 0.0f || s.copy_class < 1u || s.copy_class > 3u) {
+            !std::isfinite(s.depth) || s.depth < 0.0f || s.copy_class < 1u || s.copy_class > 3u) {
             ok = false;
             break;
         }
+        const uint64_t rd_i = (uint64_t)std::llround(std::max(0.0, (double)s.depth));
+        const uint64_t kc_i = (uint64_t)std::llround(std::max(0.0, (double)s.depth * (double)s.seq.size()));
         ok = gfa_detail::write_cstr(fp, "S\t")
           && gfa_detail::write_str(fp, s.name)
           && gfa_detail::write_char(fp, '\t')
-          && gfa_detail::write_str(fp, s.seq)
+          && (noseq ? gfa_detail::write_char(fp, '*') : gfa_detail::write_str(fp, s.seq))
           && gfa_detail::write_cstr(fp, "\tLN:i:")
           && gfa_detail::write_u64(fp, (uint64_t)s.seq.size())
+          && gfa_detail::write_cstr(fp, "\trd:i:")
+          && gfa_detail::write_u64(fp, rd_i)
+          && gfa_detail::write_cstr(fp, "\tKC:i:")
+          && gfa_detail::write_u64(fp, kc_i)
           && gfa_detail::write_cstr(fp, "\tdp:f:")
           && gfa_detail::write_f32_exact(fp, s.depth)
           && gfa_detail::write_cstr(fp, "\tcc:i:")
-          && gfa_detail::write_u64(fp, (uint64_t)s.copy_class)
-          && gfa_detail::write_char(fp, '\n');
+          && gfa_detail::write_u64(fp, (uint64_t)s.copy_class);
+        if (ok && s.hap >= 0) {
+            ok = gfa_detail::write_cstr(fp, "\thp:i:")
+              && gfa_detail::write_u64(fp, (uint64_t)s.hap);
+        }
+        if (ok) ok = gfa_detail::write_char(fp, '\n');
     }
     for (const auto& l : gfa_links) {
         if (!ok) break;
@@ -296,6 +309,27 @@ inline bool write_gfa1(
           && gfa_detail::write_char(fp, '\t')
           && gfa_detail::write_u64(fp, (uint64_t)l.ovl_bp)
           && gfa_detail::write_cstr(fp, "M\n");
+    }
+    if (gfa_aligns) {
+        for (const auto& a : *gfa_aligns) {
+            if (!ok) break;
+            if (!gfa_detail::is_valid_gfa_token(a.seg) || (a.orient != '+' && a.orient != '-')) {
+                ok = false; break;
+            }
+            ok = gfa_detail::write_cstr(fp, "A\t")
+              && gfa_detail::write_str(fp, a.seg)
+              && gfa_detail::write_char(fp, '\t')
+              && gfa_detail::write_u64(fp, a.pos)
+              && gfa_detail::write_char(fp, '\t')
+              && gfa_detail::write_char(fp, a.orient)
+              && gfa_detail::write_cstr(fp, "\tread_")
+              && gfa_detail::write_u64(fp, (uint64_t)a.read_id)
+              && gfa_detail::write_char(fp, '\t')
+              && gfa_detail::write_u64(fp, (uint64_t)a.r_beg)
+              && gfa_detail::write_char(fp, '\t')
+              && gfa_detail::write_u64(fp, (uint64_t)a.r_end)
+              && gfa_detail::write_char(fp, '\n');
+        }
     }
     return gfa_detail::close_writer(fp, ok);
 }
@@ -482,7 +516,7 @@ inline bool read_unitig_view_gfa1(const std::string& path, UnitigGraphView& view
                                  (fields[2].ptr[0] == '-') ? 1 : 0,
                                  (fields[4].ptr[0] == '-') ? 1 : 0,
                                  (int32_t)ovl});
-        } else if (rec == 'P' || rec == 'C' || rec == 'W') {
+        } else if (rec == 'P' || rec == 'C' || rec == 'W' || rec == 'A') {
             if (fields.size() < (rec == 'P' ? 4u : 7u)) { ok = false; break; }
         } else {
             ok = false; break;
@@ -504,7 +538,46 @@ inline bool read_unitig_view_gfa1(const std::string& path, UnitigGraphView& view
     return true;
 }
 
+inline bool has_gz_suffix(const std::string& path) noexcept {
+    if (path.size() < 3) return false;
+    const size_t n = path.size();
+    return path[n - 3] == '.' &&
+           (path[n - 2] == 'g' || path[n - 2] == 'G') &&
+           (path[n - 1] == 'z' || path[n - 1] == 'Z');
+}
+
 inline bool write_fasta_records(const std::string& path, const std::vector<ContigRecord>& contigs) {
+    if (has_gz_suffix(path)) {
+        gzFile gz = ::gzopen(path.c_str(), "wb");
+        if (!gz) return false;
+        ::gzbuffer(gz, (unsigned)gfa_detail::IO_BUF_BYTES);
+        auto gz_put = [&](const char* p, size_t len) -> bool {
+            while (len > 0) {
+                const unsigned chunk = (unsigned)std::min<size_t>(len, 1u << 28);
+                const int w = ::gzwrite(gz, p, chunk);
+                if (w <= 0) return false;
+                p += w; len -= (size_t)w;
+            }
+            return true;
+        };
+        bool ok = true;
+        char hdr_buf[128];
+        for (const auto& c : contigs) {
+            if (!ok) break;
+            if (!gfa_detail::is_valid_gfa_token(c.name) || !std::isfinite(c.mean_depth)) { ok = false; break; }
+            int n = std::snprintf(hdr_buf, sizeof(hdr_buf), " len=%llu circ=%d dosage=%d depth=%.1f\n",
+                                  (unsigned long long)c.seq.size(), c.is_circular ? 1 : 0, c.dosage, c.mean_depth);
+            if (n <= 0 || (size_t)n >= sizeof(hdr_buf)) { ok = false; break; }
+            const char gt_c = '>', nl_c = '\n';
+            ok = gz_put(&gt_c, 1) && gz_put(c.name.data(), c.name.size()) && gz_put(hdr_buf, (size_t)n);
+            for (size_t p = 0; p < c.seq.size() && ok; p += gfa_detail::FASTA_LINE_WIDTH) {
+                size_t chunk = std::min(gfa_detail::FASTA_LINE_WIDTH, c.seq.size() - p);
+                ok = gz_put(c.seq.data() + p, chunk) && gz_put(&nl_c, 1);
+            }
+        }
+        const int crc = ::gzclose(gz);
+        return ok && crc == Z_OK;
+    }
     FILE* fp = std::fopen(path.c_str(), "wb");
     if (!fp) return false;
     std::vector<char> wbuf(gfa_detail::IO_BUF_BYTES);

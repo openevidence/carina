@@ -77,7 +77,8 @@ public:
     }
 
     void solve() {
-        build_residual();
+        if (off_.empty()) build_residual();
+        else reset_residual();
         work_ = 0;
         Wide eps = 1; // below 1 / n on the original costs the flow is optimal: costs are scaled by n + 1
         for (const auto& a : arcs_) {
@@ -290,7 +291,14 @@ private:
     int64_t room(int64_t a, Wide limit) const { // units that cost less than `limit` each
         const int32_t law = law_[(size_t)a], left = res_[(size_t)a], back = res_[(size_t)rev_[(size_t)a]];
         if (law < 0) return left;
-        return (law & 1) ? left - below(law, left + back, 1 - limit) : below(law, left + back, limit) - back;
+        const Convex& c = convex_[(size_t)(law >> 1)];
+        const int32_t base_f = arcs_[(size_t)arc_of_[(size_t)((law & 1) ? rev_[(size_t)a] : a)]].least;
+        if (!(law & 1)) {
+            if (left > 0 && marginal(c, base_f + back + 1) < limit && (left == 1 || marginal(c, base_f + back + 2) >= limit)) return 1;
+            return below(law, base_f + left + back, limit) - (base_f + back);
+        }
+        if (left > 0 && marginal(c, base_f + left) >= 1 - limit && (left == 1 || marginal(c, base_f + left - 1) < 1 - limit)) return 1;
+        return (base_f + left) - below(law, base_f + left + back, 1 - limit);
     }
 
     void build_residual() {
@@ -317,6 +325,20 @@ private:
         cur_.assign((size_t)n_, 0);
     }
 
+    void reset_residual() {
+        for (size_t i = 0; i < arcs_.size(); ++i) {
+            const auto& a = arcs_[i];
+            const int64_t p = pos_[i], q = rev_[(size_t)p];
+            const Wide one = a.convex < 0 ? (Wide)a.cost * scale_ : marginal(convex_[(size_t)a.convex], 1);
+            res_[(size_t)p] = a.most; cost_[(size_t)p] = one;
+            res_[(size_t)q] = 0;      cost_[(size_t)q] = -one;
+        }
+        std::fill(closed_.begin(), closed_.end(), 0u);
+        std::fill(price_.begin(), price_.end(), 0);
+        std::fill(excess_.begin(), excess_.end(), 0);
+        std::fill(cur_.begin(), cur_.end(), 0);
+    }
+
     // The cheapest way for one more unit from `source` to `sink`, if it costs less than `limit`: into way_. No reduced cost is below
     // -1, true costs are multiples of n + 1 and no way has more than n arcs, so with one added to every arc the shortest way is the
     // cheapest one. It is looked for from both ends, always from the one that has cost less so far, until both together have gone as
@@ -333,6 +355,10 @@ private:
     std::vector<uint32_t> on_way_;
     std::vector<int64_t> way_, paying_;
     std::vector<int32_t> refine_queue_;
+    static constexpr size_t kDialCap = 2048u;
+    std::array<int32_t, kDialCap> dial_head_{};
+    std::vector<int32_t> dial_prev_, dial_next_, dial_bkt_;
+    size_t max_dial_b_ = 0u;
     std::vector<Wide> lp_dist_;
     std::vector<std::pair<Wide, int32_t>> lp_heap_;
     uint32_t n_searches_ = 0;
@@ -416,19 +442,68 @@ private:
     void lower_prices(Wide eps) {
         lp_dist_.assign((size_t)n_, kFar);
         lp_heap_.clear();
+        if (dial_prev_.size() < (size_t)n_) {
+            dial_head_.fill(-1);
+            dial_prev_.assign((size_t)n_, -1);
+            dial_next_.assign((size_t)n_, -1);
+            dial_bkt_.assign((size_t)n_, -1);
+        } else {
+            for (size_t bi = 0; bi <= max_dial_b_; ++bi) {
+                for (int32_t u = dial_head_[bi]; u >= 0; ) {
+                    const int32_t nx = dial_next_[(size_t)u];
+                    dial_bkt_[(size_t)u] = -1;
+                    u = nx;
+                }
+                dial_head_[bi] = -1;
+            }
+        }
+        max_dial_b_ = 0u;
+        size_t waiting = 0, dial_rem = 0;
+        auto dial_unlink = [&](int32_t u) {
+            const int32_t bi = dial_bkt_[(size_t)u];
+            if (bi < 0) return;
+            const int32_t pr = dial_prev_[(size_t)u], nx = dial_next_[(size_t)u];
+            if (pr >= 0) dial_next_[(size_t)pr] = nx; else dial_head_[(size_t)bi] = nx;
+            if (nx >= 0) dial_prev_[(size_t)nx] = pr;
+            dial_bkt_[(size_t)u] = -1;
+            --dial_rem;
+        };
+        auto dial_push = [&](int32_t u, size_t bi) {
+            const int32_t hd = dial_head_[bi];
+            dial_prev_[(size_t)u] = -1;
+            dial_next_[(size_t)u] = hd;
+            if (hd >= 0) dial_prev_[(size_t)hd] = u;
+            dial_head_[bi] = u;
+            dial_bkt_[(size_t)u] = (int32_t)bi;
+            if (bi > max_dial_b_) max_dial_b_ = bi;
+            ++dial_rem;
+        };
         auto& dist = lp_dist_;
-        size_t waiting = 0;
         for (int32_t v = 0; v < n_; ++v) {
-            if (excess_[(size_t)v] < 0) { dist[(size_t)v] = 0; lp_heap_.push_back({0, v}); }
+            if (excess_[(size_t)v] < 0) { dist[(size_t)v] = 0; dial_push(v, 0u); }
             waiting += excess_[(size_t)v] > 0;
         }
-        std::make_heap(lp_heap_.begin(), lp_heap_.end(), std::greater<>());
+        size_t cur_b = 0;
         Wide last = 0;
-        while (waiting > 0 && !lp_heap_.empty()) {
-            const auto [d, w] = lp_heap_.front();
-            std::pop_heap(lp_heap_.begin(), lp_heap_.end(), std::greater<>());
-            lp_heap_.pop_back();
-            if (d > dist[(size_t)w]) continue;
+        while (waiting > 0 && (dial_rem > 0 || !lp_heap_.empty())) {
+            Wide d = 0;
+            int32_t w = -1;
+            if (dial_rem > 0) {
+                while (cur_b < kDialCap && dial_head_[cur_b] < 0) ++cur_b;
+                if (cur_b < kDialCap) {
+                    w = dial_head_[cur_b];
+                    dial_unlink(w);
+                    d = (Wide)cur_b;
+                }
+            }
+            if (w < 0) {
+                const auto top = lp_heap_.front();
+                std::pop_heap(lp_heap_.begin(), lp_heap_.end(), std::greater<>());
+                lp_heap_.pop_back();
+                d = top.first;
+                w = top.second;
+                if (d > dist[(size_t)w]) continue;
+            }
             last = d;
             waiting -= excess_[(size_t)w] > 0;
             for (int64_t b = off_[(size_t)w]; b < off_[(size_t)w + 1]; ++b) {
@@ -438,8 +513,13 @@ private:
                 const Wide c = cost_[(size_t)a] + price_[(size_t)v] - price_[(size_t)w], dv = d + (c < 0 ? Wide(0) : c / eps + 1);
                 if (dv < dist[(size_t)v]) {
                     dist[(size_t)v] = dv;
-                    lp_heap_.push_back({dv, v});
-                    std::push_heap(lp_heap_.begin(), lp_heap_.end(), std::greater<>());
+                    dial_unlink(v);
+                    if (dv < (Wide)kDialCap) {
+                        dial_push(v, (size_t)dv);
+                    } else {
+                        lp_heap_.push_back({dv, v});
+                        std::push_heap(lp_heap_.begin(), lp_heap_.end(), std::greater<>());
+                    }
                 }
             }
         }
@@ -1049,8 +1129,10 @@ public:
     // are not even `bar` nats less likely.
     std::vector<uint8_t> resting_on_chimeras(const CopyFlowSolution& sol, double bar) const {
         std::vector<uint8_t> doubt(in_.edges.size(), 0u);
+        std::vector<uint8_t> has_edge(in_.units.size(), 0u);
+        for (const auto& e : in_.edges) { has_edge[(size_t)(e.a >> 1)] = 1u; has_edge[(size_t)(e.b >> 1)] = 1u; }
         std::vector<size_t> out;
-        for (size_t u = 0; u < in_.units.size(); ++u) if (sol.chimera[u] && sol.walks.copies[u] == 0) out.push_back(u);
+        for (size_t u = 0; u < in_.units.size(); ++u) if (sol.chimera[u] && sol.walks.copies[u] == 0 && has_edge[u]) out.push_back(u);
         if (out.empty()) return doubt;
         CopyFlowSolution at = sol;
         const WalkCosts cost = prices(at, share_reads(sol.walks.copies));

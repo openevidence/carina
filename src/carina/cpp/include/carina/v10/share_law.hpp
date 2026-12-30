@@ -16,6 +16,7 @@ namespace carina::v10 {
 
 class ShareLaw {
 public:
+    friend struct CkptIO;
     double seen = 0.0; // places
 
     // `falling`: greater shares are never more frequent than smaller ones; every one of the grid then stands for any share up to it.

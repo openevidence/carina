@@ -141,143 +141,59 @@ inline void canonicalize_read_strand_inplace(std::string& s) {
     }
 }
 
-// Strict streaming FASTQ/FASTA(.gz) reader reusing carina::gz_readline.
+// Unified fail-closed O(1)-memory streaming reader for FASTQ/FASTA (plain or parallel RFC-1951 .gz/BGZF) AND native BAM/uBAM via ReadFile.
 class SeqStream {
 public:
-    SeqStream() : buf_(LINE_BUF_BYTES) {}
-    ~SeqStream() { if (gz_) (void)close(); }
+    SeqStream() = default;
+    ~SeqStream() { (void)close(); }
 
     SeqStream(const SeqStream&) = delete;
     SeqStream& operator=(const SeqStream&) = delete;
 
-    bool open(const std::string& path) {
+    bool open(const std::string& path, int n_threads = 1) {
+        (void)close();
         path_ = path;
-        if (path.empty() || carina::is_bam_file(path)) {
-            err_ = true;
-            return false;
-        }
-        gz_ = gzopen(path.c_str(), "rb");
-        if (!gz_) {
-            err_ = true;
-            return false;
-        }
-        gzbuffer(gz_, (unsigned)GZ_BUF_BYTES);
-        fmt_ = 0;
-        has_pending_ = false;
-        pending_.clear();
         eof_ = false;
         err_ = false;
         n_records_ = 0;
+        if (path.empty()) { err_ = true; return false; }
+        rf_ = std::make_unique<carina::v10::ReadFile>();
+        if (!rf_->open(path, std::max(1, n_threads))) {
+            rf_.reset();
+            err_ = true;
+            return false;
+        }
         return true;
     }
 
     bool next(std::string& seq_out) {
         seq_out.clear();
-        if (!gz_ || err_ || eof_) return false;
-        if (fmt_ == 0) {
-            while (true) {
-                if (!carina::gz_readline(gz_, line_, buf_)) {
-                    eof_ = true;
-                    return false;
-                }
-                if (line_.empty()) continue;
-                if (line_[0] == '@') {
-                    fmt_ = 1;
-                    pending_ = line_;
-                    has_pending_ = true;
-                    break;
-                }
-                if (line_[0] == '>') {
-                    fmt_ = 2;
-                    pending_ = line_;
-                    has_pending_ = true;
-                    break;
-                }
-                err_ = true;
-                return false;
-            }
-        }
-
-        if (fmt_ == 1) {
-            while (true) {
-                if (has_pending_) {
-                    has_pending_ = false;
-                } else {
-                    if (!carina::gz_readline(gz_, pending_, buf_)) {
-                        eof_ = true;
-                        return false;
-                    }
-                    if (pending_.empty()) continue;
-                }
-                if (pending_[0] != '@') { err_ = true; return false; }
-                std::string plus, qual;
-                if (!carina::gz_readline(gz_, seq_out, buf_) ||
-                    !carina::gz_readline(gz_, plus, buf_) ||
-                    !carina::gz_readline(gz_, qual, buf_)) {
-                    err_ = true;
-                    return false;
-                }
-                if (plus.empty() || plus[0] != '+' || qual.size() != seq_out.size()) {
-                    err_ = true;
-                    return false;
-                }
-                ++n_records_;
-                return true;
-            }
-        }
-
-        // FASTA format (multi-line sequences supported)
-        while (true) {
-            if (!has_pending_) {
-                if (!carina::gz_readline(gz_, pending_, buf_)) {
-                    eof_ = true;
-                    return false;
-                }
-                if (pending_.empty()) continue;
-            }
-            if (pending_[0] != '>') { err_ = true; return false; }
-            has_pending_ = false;
-            seq_out.clear();
-            while (carina::gz_readline(gz_, line_, buf_)) {
-                if (line_.empty()) continue;
-                if (line_[0] == '>') {
-                    pending_ = line_;
-                    has_pending_ = true;
-                    break;
-                }
-                seq_out.append(line_);
-            }
-            if (!has_pending_) eof_ = true;
-            ++n_records_;
-            return true;
-        }
-    }
-
-    bool close() {
-        if (!gz_) return !err_;
-        int gz_err = Z_OK;
-        gzerror(gz_, &gz_err);
-        bool eof_ok = (gzeof(gz_) != 0) && (gz_err == Z_OK || gz_err == Z_STREAM_END);
-        int close_rc = gzclose(gz_);
-        gz_ = nullptr;
-        if (err_ || !eof_ok || close_rc != Z_OK) {
-            err_ = true;
+        if (!rf_ || err_ || eof_) return false;
+        if (!rf_->next(seq_out, qual_tmp_)) {
+            if (!rf_->ok()) err_ = true;
+            eof_ = true;
             return false;
         }
+        ++n_records_;
         return true;
     }
 
-    bool has_error() const noexcept { return err_; }
+    bool close() {
+        bool ok = !err_;
+        if (rf_) {
+            if (!rf_->ok()) ok = false;
+            rf_.reset();
+        }
+        return ok;
+    }
+
+    bool had_error() const noexcept { return err_ || (rf_ && !rf_->ok()); }
     uint64_t records_read() const noexcept { return n_records_; }
 
 private:
     std::string path_;
-    gzFile gz_ = nullptr;
-    std::vector<char> buf_;
-    std::string line_;
-    std::string pending_;
-    int fmt_ = 0; // 0=unknown, 1=FASTQ, 2=FASTA
-    bool has_pending_ = false;
+    std::unique_ptr<carina::v10::ReadFile> rf_;
+    std::string qual_tmp_;
     bool eof_ = false;
     bool err_ = false;
     uint64_t n_records_ = 0;
@@ -895,7 +811,7 @@ inline bool align_ul_to_graph(
 
     for (const auto& path : ul_paths) {
         hook_detail::SeqStream ss;
-        if (!ss.open(path)) {
+        if (!ss.open(path, n_threads)) {
             std::cerr << "[ERROR] Cannot open or invalid ONT-UL input: " << path << "\n";
             return false;
         }
@@ -1343,11 +1259,11 @@ inline bool align_hic_to_graph(
 
     for (size_t fi = 0; fi < h1_paths.size(); ++fi) {
         hook_detail::SeqStream s1, s2;
-        if (!s1.open(h1_paths[fi])) {
+        if (!s1.open(h1_paths[fi], std::max(1, n_threads / 2))) {
             std::cerr << "[ERROR] Cannot open or invalid Hi-C R1 input: " << h1_paths[fi] << "\n";
             return false;
         }
-        if (!s2.open(h2_paths[fi])) {
+        if (!s2.open(h2_paths[fi], std::max(1, n_threads / 2))) {
             std::cerr << "[ERROR] Cannot open or invalid Hi-C R2 input: " << h2_paths[fi] << "\n";
             return false;
         }
@@ -1443,7 +1359,7 @@ inline bool phase_haplotypes_with_hic(
     auto validate_streams_only = [&]() -> bool {
         for (size_t fi = 0; fi < h1_paths.size(); ++fi) {
             hook_detail::SeqStream s1, s2;
-            if (!s1.open(h1_paths[fi]) || !s2.open(h2_paths[fi])) return false;
+            if (!s1.open(h1_paths[fi], std::max(1, n_threads / 2)) || !s2.open(h2_paths[fi], std::max(1, n_threads / 2))) return false;
             std::string r1, r2;
             bool mismatch = false;
             while (true) {
@@ -1614,7 +1530,7 @@ inline bool phase_haplotypes_with_hic(
 
     for (size_t fi = 0; fi < h1_paths.size(); ++fi) {
         hook_detail::SeqStream s1, s2;
-        if (!s1.open(h1_paths[fi]) || !s2.open(h2_paths[fi])) return false;
+        if (!s1.open(h1_paths[fi], std::max(1, n_threads / 2)) || !s2.open(h2_paths[fi], std::max(1, n_threads / 2))) return false;
         std::string r1, r2;
         bool mismatch = false;
         while (true) {

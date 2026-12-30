@@ -94,6 +94,7 @@ private:
 
 class SiteLaw {
 public:
+    friend struct CkptIO;
     QualityLaw quality;
     // Before anything is learned: errors fall on reads independently, at one rate.
     explicit SiteLaw(double rate = 1e-3) : errors_({rate}, false, kFewReads), variants_({0.5}, false, kFewReads), paired_(variants_) {

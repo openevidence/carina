@@ -344,7 +344,9 @@ inline ReadConsensusStats settle_once(
     double& unconfirmed, // share of the words of the contigs: found in the first pass
     std::vector<carina::RLESeq>* cached_rle = nullptr,
     std::vector<uint8_t>* dirty_ctg = nullptr,
-    std::vector<std::vector<detail::UnconfirmedPlace>>* cached_places = nullptr
+    std::vector<std::vector<detail::UnconfirmedPlace>>* cached_places = nullptr,
+    const std::vector<uint8_t>* circ_ctg_flag = nullptr,
+    std::vector<uint32_t>* circ_readers_out = nullptr
 ) {
     using namespace detail;
     ReadConsensusStats st;
@@ -467,14 +469,17 @@ inline ReadConsensusStats settle_once(
         }
     }
 
+    const bool collect_circ = (circ_ctg_flag != nullptr && circ_readers_out != nullptr);
     const carina_ext::ReadWindows pages(raw_store, 64, (readers.size() == raw_store.size()) ? nullptr : &readers);
     struct Near { uint32_t rid, beg, end; }; // a read and the places [beg, end) under one of its placements
     std::vector<std::vector<Near>> tl_near((size_t)std::max(1, n_threads));
     std::vector<std::vector<ObservedSegment>> tl_seen((size_t)std::max(1, n_threads));
+    std::vector<std::vector<uint32_t>> tl_circ((size_t)(collect_circ ? std::max(1, n_threads) : 0));
     #pragma omp parallel num_threads(n_threads)
     {
-        auto& seen = tl_seen[(size_t)omp_get_thread_num()];
-        auto& near = tl_near[(size_t)omp_get_thread_num()];
+        const size_t tid_c = (size_t)omp_get_thread_num();
+        auto& seen = tl_seen[tid_c];
+        auto& near = tl_near[tid_c];
         struct Hits {
             uint64_t weight = 0; uint32_t cid = 0; uint8_t rc = 0;
             HitAxes::Anchor lo, hi;
@@ -499,6 +504,17 @@ inline ReadConsensusStats settle_once(
             raw_store.decode_rle(rid, fwd);
             const int L = (int)fwd.bases.size();
             idx.extract_minimizers(fwd.bases, mins);
+            if (collect_circ) {
+                bool hits_circ = false;
+                for (size_t mi = 0; mi < mins.size() && !hits_circ; ++mi) {
+                    const auto* ke = idx.find_span(mins[mi].key, mins[mi].hash);
+                    if (!ke) continue;
+                    for (uint32_t j = 0; j < ke->len; ++j) {
+                        if ((*circ_ctg_flag)[HpcIndex::unpack_rid(idx.postings[(size_t)(ke->beg + j)])]) { hits_circ = true; break; }
+                    }
+                }
+                if (hits_circ) tl_circ[tid_c].push_back(rid);
+            }
             if (use_bloom && L <= kBloomMaxReadRle) {
                 uint32_t bloom_hits = 0;
                 for (const auto& m : mins) bloom_hits += (uint32_t)((place_bloom[(m.hash >> 6) & kPlaceBloomMask] >> (m.hash & 63u)) & 1ULL);
@@ -667,6 +683,12 @@ inline ReadConsensusStats settle_once(
     }
     // All placements are complete. Scoring distinct observations only needs
     // the segments themselves, not the read pages, seed index or run arrays.
+    if (collect_circ) {
+        circ_readers_out->clear();
+        for (auto& v : tl_circ) circ_readers_out->insert(circ_readers_out->end(), v.begin(), v.end());
+        std::sort(circ_readers_out->begin(), circ_readers_out->end());
+        circ_readers_out->erase(std::unique(circ_readers_out->begin(), circ_readers_out->end()), circ_readers_out->end());
+    }
     idx.clear();
     if (!cached_rle) rle.clear();
     raw_store.release_page_cache();
@@ -716,12 +738,18 @@ inline ReadConsensusStats settle_once(
         for (size_t j = 0; j < n; ++j) piv_work.push_back({(uint32_t)p, 0u, (uint32_t)j, row[p] + j});
         for (size_t j = 0; j < n; ++j) if (j != r0) piv_work.push_back({(uint32_t)p, 1u, (uint32_t)j, row[p] + n + j});
     }
-    // Sort flattened (pivot, variant) pairs longest-first so large satellite alignments never tail-stall one thread!
+    std::vector<size_t> max_var_len(places.size(), 0u);
+    for (size_t p = 0; p < places.size(); ++p) {
+        size_t ml = presents[p].size();
+        for (size_t k = at[p]; k < at[p + 1]; ++k) ml = std::max(ml, seen[variants[k].beg].seq.size());
+        max_var_len[p] = ml;
+    }
+    // Group flattened (pivot, variant) pairs by (max_var_len[p] DESC, p, piv, j) so distance.prepare(ps) runs ONCE per (p, piv)!
     std::sort(piv_work.begin(), piv_work.end(), [&](const PivotPair& a, const PivotPair& b) {
-        const size_t la = seen[variants[at[a.p] + a.j].beg].seq.size();
-        const size_t lb = seen[variants[at[b.p] + b.j].beg].seq.size();
-        if (la != lb) return la > lb;
-        return a.dst < b.dst;
+        if (max_var_len[a.p] != max_var_len[b.p]) return max_var_len[a.p] > max_var_len[b.p];
+        if (a.p != b.p) return a.p < b.p;
+        if (a.piv != b.piv) return a.piv < b.piv;
+        return a.j < b.j;
     });
     std::vector<int32_t> piv_dist(row.back(), 0);
     #pragma omp parallel num_threads(n_threads)
@@ -745,12 +773,6 @@ inline ReadConsensusStats settle_once(
     // The sequence under which all reads are most likely: the best of those observed, or the present one, and what can be
     // made of it. Exact metric triangle-inequality lower/upper bounds against pivots (present, order[0], ...) prune
     // provably suboptimal candidates in O(n) with 100.000% bit-exact medoid selection!
-    std::vector<size_t> max_var_len(places.size(), 0u);
-    for (size_t p = 0; p < places.size(); ++p) {
-        size_t ml = presents[p].size();
-        for (size_t k = at[p]; k < at[p + 1]; ++k) ml = std::max(ml, seen[variants[k].beg].seq.size());
-        max_var_len[p] = ml;
-    }
     std::vector<size_t> p_sched;
     p_sched.reserve(places.size());
     for (size_t p = 0; p < places.size(); ++p) if (at[p + 1] > at[p]) p_sched.push_back(p);
@@ -766,7 +788,7 @@ inline ReadConsensusStats settle_once(
     size_t heavy_end = 0;
     while (heavy_end < p_sched.size()) {
         const size_t ph = p_sched[heavy_end];
-        if ((at[ph + 1] - at[ph]) * max_var_len[ph] < 16384u || (at[ph + 1] - at[ph]) < 2u) break;
+        if ((at[ph + 1] - at[ph]) * max_var_len[ph] < 524288u || (at[ph + 1] - at[ph]) < 16u) break;
         ++heavy_end;
     }
 
@@ -842,10 +864,11 @@ inline ReadConsensusStats settle_once(
                 const std::string& si_str = seen[v[i].beg].seq;
                 const int64_t li = (int64_t)si_str.size();
                 d_lo.resize(n);
+                std::vector<int32_t> d_hi(n, 0);
                 int32_t far_hi = 0;
                 for (size_t j = 0; j < n; ++j) {
-                    if (j == i) { d_lo[j] = 0; continue; }
-                    if (j == r0) { d_lo[j] = d_r0[i]; far_hi = std::max(far_hi, d_r0[i]); continue; }
+                    if (j == i) { d_lo[j] = d_hi[j] = 0; continue; }
+                    if (j == r0) { d_lo[j] = d_hi[j] = d_r0[i]; far_hi = std::max(far_hi, d_r0[i]); continue; }
                     const int64_t lj = (int64_t)seen[v[j].beg].seq.size();
                     int32_t lo = (int32_t)std::max<int64_t>({std::abs((int64_t)d_pres[i] - (int64_t)d_pres[j]),
                                                              std::abs((int64_t)d_r0[i] - (int64_t)d_r0[j]),
@@ -859,9 +882,11 @@ inline ReadConsensusStats settle_once(
                         hi = std::min<int32_t>(hi, pv[i] + pv[j]);
                     }
                     d_lo[j] = lo;
+                    d_hi[j] = hi;
                     far_hi = std::max(far_hi, hi);
                 }
                 if (!(cost_lower_bound(d_lo, far_hi, best) < best)) continue;
+                bool pruned_mid = false;
                 if (par_inner && n_threads > 1 && n >= 4u) {
                     #pragma omp parallel num_threads(n_threads)
                     {
@@ -869,8 +894,7 @@ inline ReadConsensusStats settle_once(
                         tl_dist.prepare(si_str);
                         #pragma omp for schedule(dynamic, 1)
                         for (size_t j = 0; j < n; ++j) {
-                            if (j == i) { now[j] = 0; continue; }
-                            if (j == r0) { now[j] = d_r0[i]; continue; }
+                            if (d_lo[j] == d_hi[j]) { now[j] = d_lo[j]; continue; }
                             bool found_ep = false;
                             for (size_t ep = 0; ep < extra_ids.size(); ++ep) {
                                 if (extra_ids[ep] == j) { now[j] = extra_pivs[ep][i]; found_ep = true; break; }
@@ -880,16 +904,22 @@ inline ReadConsensusStats settle_once(
                     }
                 } else {
                     distance.prepare(si_str);
-                    for (size_t j = 0; j < n; ++j) {
-                        if (j == i) { now[j] = 0; continue; }
-                        if (j == r0) { now[j] = d_r0[i]; continue; }
+                    size_t computed = 0;
+                    for (size_t oj = 0; oj < n; ++oj) {
+                        const size_t j = order[oj];
+                        if (d_lo[j] == d_hi[j]) { now[j] = d_lo[j]; continue; }
                         bool found_ep = false;
                         for (size_t ep = 0; ep < extra_ids.size(); ++ep) {
                             if (extra_ids[ep] == j) { now[j] = extra_pivs[ep][i]; found_ep = true; break; }
                         }
                         if (!found_ep) now[j] = distance.against_prepared(seen[v[j].beg].seq);
+                        d_lo[j] = now[j];
+                        if ((++computed & 7u) == 0u && oj + 1u < n) {
+                            if (!(cost_lower_bound(d_lo, far_hi, best) < best)) { pruned_mid = true; break; }
+                        }
                     }
                 }
+                if (pruned_mid) continue;
                 if (extra_pivs.size() < 256u) {
                     extra_pivs.push_back(now);
                     extra_ids.push_back(i);
@@ -965,15 +995,16 @@ inline ReadConsensusStats settle_once(
         better[p] = 1u;
     };
 
-    if (heavy_end > 0) {
+    const size_t seq_heavy_end = heavy_end;
+    if (seq_heavy_end > 0) {
         EditDistance distance;
         SequenceVotes votes;
         std::vector<int32_t> d_lo;
         std::vector<std::vector<int32_t>> extra_pivs;
         std::vector<size_t> extra_ids;
-        for (size_t si = 0; si < heavy_end; ++si) solve_place(p_sched[si], true, distance, votes, d_lo, extra_pivs, extra_ids);
+        for (size_t si = 0; si < seq_heavy_end; ++si) solve_place(p_sched[si], true, distance, votes, d_lo, extra_pivs, extra_ids);
     }
-    if (heavy_end < p_sched.size()) {
+    if (seq_heavy_end < p_sched.size()) {
         #pragma omp parallel num_threads(n_threads)
         {
             EditDistance distance;
@@ -982,7 +1013,7 @@ inline ReadConsensusStats settle_once(
             std::vector<std::vector<int32_t>> extra_pivs;
             std::vector<size_t> extra_ids;
             #pragma omp for schedule(dynamic, 1)
-            for (size_t si = heavy_end; si < p_sched.size(); ++si) solve_place(p_sched[si], false, distance, votes, d_lo, extra_pivs, extra_ids);
+            for (size_t si = seq_heavy_end; si < p_sched.size(); ++si) solve_place(p_sched[si], false, distance, votes, d_lo, extra_pivs, extra_ids);
         }
     }
     st.n_spanned = n_spanned;
@@ -1044,9 +1075,21 @@ inline int32_t settle_on_likeliest_reads(
     int passes = 0;
     int32_t anchored = 0;
     double unconfirmed = 0.5;
-    auto run_frame = [&](std::vector<ContigRange> seed_open) {
-        std::vector<uint32_t> readers(raw_store.size());
-        std::iota(readers.begin(), readers.end(), 0u);
+    std::vector<uint8_t> circ_flag(contigs.size(), 0u);
+    bool any_circ = false;
+    for (size_t c = 0; c < contigs.size(); ++c) {
+        if (contigs[c].is_circular && contigs[c].seq.size() >= 2) { circ_flag[c] = 1u; any_circ = true; }
+    }
+    std::vector<uint32_t> circ_readers;
+    bool have_circ_readers = false;
+    auto run_frame = [&](std::vector<ContigRange> seed_open, const std::vector<uint32_t>* init_readers = nullptr) {
+        std::vector<uint32_t> readers;
+        if (init_readers) {
+            readers = *init_readers;
+        } else {
+            readers.resize(raw_store.size());
+            std::iota(readers.begin(), readers.end(), 0u);
+        }
         std::vector<ContigRange> open = std::move(seed_open);
         std::vector<carina::RLESeq> cached_rle(contigs.size());
         std::vector<uint8_t> dirty_ctg(contigs.size(), open.empty() ? 1u : 0u);
@@ -1056,9 +1099,14 @@ inline int32_t settle_on_likeliest_reads(
             #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 4)
             for (size_t c = 0; c < contigs.size(); ++c) if (!dirty_ctg[c]) cached_rle[c] = carina::rle_encode(contigs[c].seq);
         }
+        bool first_in_frame = true;
         for (size_t last = SIZE_MAX; ; ) { // for as long as fewer and fewer places change
+            const bool want_circ = (first_in_frame && init_readers == nullptr && any_circ);
+            first_in_frame = false;
             const auto s = settle_once(contigs, raw_store, contig_hap, support, eps_hpc, n_threads, readers, open, unconfirmed,
-                                       &cached_rle, &dirty_ctg, &cached_places);
+                                       &cached_rle, &dirty_ctg, &cached_places,
+                                       want_circ ? &circ_flag : nullptr, want_circ ? &circ_readers : nullptr);
+            if (want_circ && s.n_places > 0) have_circ_readers = true;
             if (++passes == 1) { n_places = s.n_places; n_spanned = s.n_spanned; anchored = s.anchored; }
             n_changed += s.n_changed;
             bases += s.bases_changed;
@@ -1079,7 +1127,7 @@ inline int32_t settle_on_likeliest_reads(
             circ_open.push_back({(uint32_t)c, 0, (int64_t)cs.size()});
         }
     }
-    if (!circ_open.empty()) run_frame(std::move(circ_open));
+    if (!circ_open.empty()) run_frame(std::move(circ_open), have_circ_readers ? &circ_readers : nullptr);
     #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
     for (size_t c = 0; c < contigs.size(); ++c) {
         if (rewritten[c] || contigs[c].is_circular) {

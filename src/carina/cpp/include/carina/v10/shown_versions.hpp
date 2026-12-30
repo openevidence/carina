@@ -105,11 +105,33 @@ double raised_until(const Reads& reads, double enough) {
 // Where one read differs from the contig, with two equal runs on either side: `n` bases of the contig from `at` on, `m` of the read.
 struct Difference {
     static constexpr size_t kLongest = 48;
-    uint32_t cid = 0, at = 0;
-    uint8_t n = 0, m = 0;
-    std::array<char, kLongest> seq{};
+    std::array<uint64_t, 2> seq_w{};
     uint64_t mol_hash = 0;
-    uint32_t mol_id = 0;
+    uint32_t cid = 0, at = 0, mol_id = 0;
+    uint8_t n = 0, m = 0;
+    static inline uint64_t enc_base(char c) noexcept {
+        switch (c) {
+            case 'C': case 'c': return 1ULL;
+            case 'G': case 'g': return 2ULL;
+            case 'T': case 't': return 3ULL;
+            default: return 0ULL;
+        }
+    }
+    inline void clear_seq() noexcept { seq_w = {0ULL, 0ULL}; }
+    inline void set_base(size_t i, char c) noexcept {
+        const uint64_t code = enc_base(c);
+        const size_t wi = i >> 5;
+        const unsigned sh = (unsigned)((31u - (i & 31u)) * 2u);
+        seq_w[wi] = (seq_w[wi] & ~(3ULL << sh)) | (code << sh);
+    }
+    inline char base_at(size_t i) const noexcept {
+        static constexpr char kDec[4] = {'A', 'C', 'G', 'T'};
+        const unsigned sh = (unsigned)((31u - (i & 31u)) * 2u);
+        return kDec[(seq_w[i >> 5] >> sh) & 3ULL];
+    }
+    inline void unpack_to(std::array<char, kLongest>& buf) const noexcept {
+        for (size_t i = 0; i < m; ++i) buf[i] = base_at(i);
+    }
 };
 
 // Aligns every read with the contigs it fits. visit(read, its runs, those of its other strand, placements, alignments, odds). A read
@@ -272,60 +294,42 @@ public:
         }
 
         static constexpr size_t kDetBlocks = 64u;
-        // Canonicalize differences inside judge() so any caller bucket/order/thread count gives bit-identical laws!
-        std::vector<std::vector<Difference>> canon_diffs(kinds.size());
+        static constexpr size_t kRcWinCap = Difference::kLongest + 2u * (size_t)ReadErrors::kBeside + 16u;
+        static constexpr size_t kRcSvCap = Difference::kLongest + 16u;
+        // Canonicalize differences inside judge() into 64 (cid, at)-hashed buckets IN PLACE (ZERO 2x merge buffer,
+        // and kinds[k].differences stays populated for BOTH update_mol_llr & freeze_error_tables!).
+        auto diff_bkt = [](const Difference& d) noexcept -> size_t {
+            const uint64_t h = ((uint64_t)d.cid * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)d.at * 0xbf58476d1ce4e5b9ULL);
+            return (size_t)((h * 0x94d049bb133111ebULL) >> 58);
+        };
         for (size_t k = 0; k < kinds.size(); ++k) {
-            size_t tot_d = 0;
-            for (const auto& dv : kinds[k].differences) tot_d += dv.size();
-            auto& cd = canon_diffs[k];
-            cd.reserve(tot_d);
-            for (auto& dv : kinds[k].differences) { cd.insert(cd.end(), dv.begin(), dv.end()); std::vector<Difference>().swap(dv); }
             auto cmp_d = [](const Difference& a, const Difference& b) {
                 if (a.cid != b.cid) return a.cid < b.cid;
                 if (a.at != b.at) return a.at < b.at;
                 if (a.n != b.n) return a.n < b.n;
                 if (a.m != b.m) return a.m < b.m;
-                const int cmp = std::memcmp(a.seq.data(), b.seq.data(), a.m);
-                if (cmp != 0) return cmp < 0;
+                if (a.seq_w != b.seq_w) return a.seq_w < b.seq_w;
                 if (a.mol_hash != b.mol_hash) return a.mol_hash < b.mol_hash;
                 return a.mol_id < b.mol_id;
             };
-            const int st = std::min(std::max(1, n_threads), 16);
-            if (st <= 1 || cd.size() < 65536u) {
-                std::sort(cd.begin(), cd.end(), cmp_d);
-            } else {
-                const size_t nd = cd.size();
-                std::vector<size_t> bnd((size_t)st + 1u, 0u);
-                for (int t = 0; t <= st; ++t) bnd[(size_t)t] = ((size_t)t * nd) / (size_t)st;
-                #pragma omp parallel for num_threads(st) schedule(static, 1)
-                for (int t = 0; t < st; ++t) std::sort(cd.begin() + (ptrdiff_t)bnd[(size_t)t], cd.begin() + (ptrdiff_t)bnd[(size_t)t + 1u], cmp_d);
-                std::vector<Difference> tmp_d(nd);
-                bool in_tmp = false;
-                for (size_t step = 1u; step < (size_t)st; step <<= 1) {
-                    const size_t n_m = ((size_t)st + 2u * step - 1u) / (2u * step);
-                    #pragma omp parallel for num_threads(st) schedule(dynamic, 1)
-                    for (size_t m = 0; m < n_m; ++m) {
-                        const size_t c0 = m * 2u * step, c1 = std::min((size_t)st, c0 + step), c2 = std::min((size_t)st, c0 + 2u * step);
-                        const size_t i0 = bnd[c0], i1 = bnd[c1], i2 = bnd[c2];
-                        if (!in_tmp) {
-                            if (c1 < c2) std::merge(cd.begin() + (ptrdiff_t)i0, cd.begin() + (ptrdiff_t)i1, cd.begin() + (ptrdiff_t)i1, cd.begin() + (ptrdiff_t)i2, tmp_d.begin() + (ptrdiff_t)i0, cmp_d);
-                            else std::copy(cd.begin() + (ptrdiff_t)i0, cd.begin() + (ptrdiff_t)i1, tmp_d.begin() + (ptrdiff_t)i0);
-                        } else {
-                            if (c1 < c2) std::merge(tmp_d.begin() + (ptrdiff_t)i0, tmp_d.begin() + (ptrdiff_t)i1, tmp_d.begin() + (ptrdiff_t)i1, tmp_d.begin() + (ptrdiff_t)i2, cd.begin() + (ptrdiff_t)i0, cmp_d);
-                            else std::copy(tmp_d.begin() + (ptrdiff_t)i0, tmp_d.begin() + (ptrdiff_t)i1, cd.begin() + (ptrdiff_t)i0);
-                        }
-                    }
-                    in_tmp = !in_tmp;
-                }
-                if (in_tmp) cd.swap(tmp_d);
+            auto& dvs = kinds[k].differences;
+            [[maybe_unused]] const int st = std::min(std::max(1, n_threads), 16);
+            std::array<size_t, kDetBlocks> b_sz{};
+            for (const auto& dv : dvs) for (const auto& d : dv) ++b_sz[diff_bkt(d)];
+            std::vector<std::vector<Difference>> bkts(kDetBlocks);
+            for (size_t b = 0; b < kDetBlocks; ++b) bkts[b].reserve(b_sz[b]);
+            for (size_t i = dvs.size(); i-- > 0; ) {
+                for (const auto& d : dvs[i]) bkts[diff_bkt(d)].push_back(d);
+                std::vector<Difference>().swap(dvs[i]);
             }
+            dvs = std::move(bkts);
+            #pragma omp parallel for num_threads(st) schedule(dynamic, 1)
+            for (size_t b = 0; b < kDetBlocks; ++b) std::sort(dvs[b].begin(), dvs[b].end(), cmp_d);
         }
         std::vector<ReadErrors::Counts> counts(kDetBlocks);
         auto learn = [&](bool by_context, bool strand_specific) {
             for (size_t kind = 0; kind < kinds.size(); ++kind) {
                 const Elsewhere& there = kinds[kind];
-                const auto& dv = canon_diffs[kind];
-                const size_t nd_tot = dv.size();
                 const size_t np_tot = places.size();
                 #pragma omp parallel num_threads(n_threads)
                 {
@@ -337,23 +341,25 @@ public:
                     for (size_t blk = 0; blk < kDetBlocks; ++blk) {
                         auto& n = counts[blk];
                         n = ReadErrors::Counts();
-                        const size_t di0 = (blk * nd_tot) / kDetBlocks, di1 = ((blk + 1u) * nd_tot) / kDetBlocks;
-                        for (size_t di = di0; di < di1; ) {
+                        const auto& dv = there.differences[blk];
+                        const size_t di1 = dv.size();
+                        for (size_t di = 0; di < di1; ) {
                             {
                                 const auto& d0 = dv[di];
-                                const std::string_view sv(d0.seq.data(), d0.m);
+                                std::array<char, Difference::kLongest> d0_buf{}; d0.unpack_to(d0_buf);
+                                const std::string_view sv(d0_buf.data(), d0.m);
                                 if (!strand_specific || d0.mol_hash == 0) {
                                     size_t dj = di + 1u;
                                     while (dj < di1 && (!strand_specific || dv[dj].mol_hash == 0) &&
                                            dv[dj].cid == d0.cid && dv[dj].at == d0.at && dv[dj].n == d0.n && dv[dj].m == d0.m &&
-                                           std::memcmp(dv[dj].seq.data(), d0.seq.data(), d0.m) == 0) ++dj;
+                                           dv[dj].seq_w == d0.seq_w) ++dj;
                                     errors[kind].show(contigs[d0.cid].seq, d0.at, d0.n, sv, w, -HUGE_VAL, &n, 1.0, false, (int64_t)(dj - di));
                                     di = dj;
                                 } else {
                                     const size_t beside = (size_t)ReadErrors::kBeside;
                                     const size_t wlen = (size_t)d0.n + 2 * beside;
                                     const std::string_view win(contigs[d0.cid].seq.data() + d0.at - beside, wlen);
-                                    char rc_win_buf[Difference::kLongest + 2 * ReadErrors::kBeside + 16]{}, rc_sv_buf[Difference::kLongest + 16]{};
+                                    char rc_win_buf[kRcWinCap]{}, rc_sv_buf[kRcSvCap]{};
                                     for (size_t bi = 0; bi < wlen; ++bi) rc_win_buf[bi] = carina::comp_base(win[wlen - 1u - bi]);
                                     for (size_t bi = 0; bi < d0.m; ++bi) rc_sv_buf[bi] = carina::comp_base(sv[d0.m - 1u - bi]);
                                     const std::string_view rc_win(rc_win_buf, wlen), rc_sv(rc_sv_buf, d0.m);
@@ -364,7 +370,7 @@ public:
                                     size_t dj = di;
                                     while (dj < di1 && dv[dj].mol_hash != 0 &&
                                            dv[dj].cid == d0.cid && dv[dj].at == d0.at && dv[dj].n == d0.n && dv[dj].m == d0.m &&
-                                           std::memcmp(dv[dj].seq.data(), d0.seq.data(), d0.m) == 0) {
+                                           dv[dj].seq_w == d0.seq_w) {
                                         const double loo = std::clamp(mol_llr[dv[dj].mol_id] - (lp - lm), -30.0, 30.0);
                                         const double pi_p = 1.0 / (1.0 + std::exp(-loo));
                                         const double m = std::max(lp, lm);
@@ -466,32 +472,32 @@ public:
             std::fill(mol_llr.begin(), mol_llr.end(), 0.0);
             std::vector<std::vector<std::pair<uint32_t, float>>> tl_d((size_t)nt);
             for (size_t kind = 0; kind < kinds.size(); ++kind) {
-                const auto& dv = canon_diffs[kind];
-                const size_t nd_tot = dv.size();
+                const Elsewhere& there = kinds[kind];
                 #pragma omp parallel num_threads(n_threads)
                 {
                     ReadErrors::Scratch w;
                     auto& loc = tl_d[(size_t)omp_get_thread_num()];
                     #pragma omp for schedule(dynamic, 1) nowait
-                    for (size_t blk = 0; blk < kDetBlocks; ++blk) {
-                        const size_t di0 = (blk * nd_tot) / kDetBlocks, di1 = ((blk + 1u) * nd_tot) / kDetBlocks;
-                        for (size_t di = di0; di < di1; ) {
+                    for (size_t k = 0; k < there.differences.size(); ++k) {
+                        const auto& dv = there.differences[k];
+                        for (size_t di = 0; di < dv.size(); ) {
                             const auto& d = dv[di];
                             if (d.mol_hash == 0) { ++di; continue; }
                             const size_t beside = (size_t)ReadErrors::kBeside;
                             const size_t wlen = (size_t)d.n + 2 * beside;
                             const std::string_view win(contigs[d.cid].seq.data() + d.at - beside, wlen);
-                            const std::string_view sv(d.seq.data(), d.m);
-                            char rc_win_buf[Difference::kLongest + 2 * ReadErrors::kBeside + 16]{}, rc_sv_buf[Difference::kLongest + 16]{};
+                            std::array<char, Difference::kLongest> d_buf{}; d.unpack_to(d_buf);
+                            const std::string_view sv(d_buf.data(), d.m);
+                            char rc_win_buf[kRcWinCap]{}, rc_sv_buf[kRcSvCap]{};
                             for (size_t bi = 0; bi < wlen; ++bi) rc_win_buf[bi] = carina::comp_base(win[wlen - 1u - bi]);
                             for (size_t bi = 0; bi < d.m; ++bi) rc_sv_buf[bi] = carina::comp_base(sv[d.m - 1u - bi]);
                             const double lp = errors[kind].show(win, beside, d.n, sv, w, -HUGE_VAL, nullptr);
                             const double lm = errors[kind].show(std::string_view(rc_win_buf, wlen), beside, d.n, std::string_view(rc_sv_buf, d.m), w, -HUGE_VAL, nullptr);
                             const float dl = (float)(lp - lm);
                             size_t dj = di;
-                            while (dj < di1 && dv[dj].mol_hash != 0 &&
+                            while (dj < dv.size() && dv[dj].mol_hash != 0 &&
                                    dv[dj].cid == d.cid && dv[dj].at == d.at && dv[dj].n == d.n && dv[dj].m == d.m &&
-                                   std::memcmp(dv[dj].seq.data(), d.seq.data(), d.m) == 0) {
+                                   dv[dj].seq_w == d.seq_w) {
                                 if (dl != 0.0f) loc.push_back({dv[dj].mol_id, dl});
                                 ++dj;
                             }
@@ -579,7 +585,7 @@ public:
                 return s;
             };
             for (size_t kind = 0; kind < kinds.size(); ++kind) {
-                for (const auto& d : canon_diffs[kind]) {
+                for (const auto& dv : kinds[kind].differences) for (const auto& d : dv) {
                     if (d.mol_hash == 0) continue;
                     const size_t b0 = d.at >= 2 ? d.at - 2 : 0, b1 = std::min(contigs[d.cid].seq.size(), (size_t)d.at + d.n + 2);
                     mol_llr[d.mol_id] += score_window(std::string_view(contigs[d.cid].seq.data() + b0, b1 - b0), kind);
@@ -665,23 +671,23 @@ public:
             base_diff_fp.assign(n_molecules, 0);
             std::vector<std::vector<std::pair<uint32_t, float>>> tl_bd((size_t)nt_f);
             for (size_t kind = 0; kind < kinds.size(); ++kind) {
-                const auto& dv = canon_diffs[kind];
-                const size_t nd_tot = dv.size();
                 #pragma omp parallel num_threads(n_threads)
                 {
                     ReadErrors::Scratch w;
                     auto& loc = tl_bd[(size_t)omp_get_thread_num()];
                     #pragma omp for schedule(dynamic, 1)
                     for (size_t blk = 0; blk < kDetBlocks; ++blk) {
-                        const size_t di0 = (blk * nd_tot) / kDetBlocks, di1 = ((blk + 1u) * nd_tot) / kDetBlocks;
-                        for (size_t di = di0; di < di1; ) {
+                        const auto& dv = kinds[kind].differences[blk];
+                        const size_t di1 = dv.size();
+                        for (size_t di = 0; di < di1; ) {
                             const auto& d = dv[di];
                             if (d.mol_hash == 0) { ++di; continue; }
                             const size_t beside = (size_t)ReadErrors::kBeside;
                             const size_t wlen = (size_t)d.n + 2 * beside;
                             const std::string_view win(contigs[d.cid].seq.data() + d.at - beside, wlen);
-                            const std::string_view sv(d.seq.data(), d.m);
-                            char rc_win_buf[Difference::kLongest + 2 * ReadErrors::kBeside + 16]{}, rc_sv_buf[Difference::kLongest + 16]{};
+                            std::array<char, Difference::kLongest> d_buf{}; d.unpack_to(d_buf);
+                            const std::string_view sv(d_buf.data(), d.m);
+                            char rc_win_buf[kRcWinCap]{}, rc_sv_buf[kRcSvCap]{};
                             for (size_t bi = 0; bi < wlen; ++bi) rc_win_buf[bi] = carina::comp_base(win[wlen - 1u - bi]);
                             for (size_t bi = 0; bi < d.m; ++bi) rc_sv_buf[bi] = carina::comp_base(sv[d.m - 1u - bi]);
                             const double lp = errors[kind].show(win, beside, d.n, sv, w, -HUGE_VAL, nullptr);
@@ -690,7 +696,7 @@ public:
                             size_t dj = di;
                             while (dj < di1 && dv[dj].mol_hash != 0 &&
                                    dv[dj].cid == d.cid && dv[dj].at == d.at && dv[dj].n == d.n && dv[dj].m == d.m &&
-                                   std::memcmp(dv[dj].seq.data(), d.seq.data(), d.m) == 0) {
+                                   dv[dj].seq_w == d.seq_w) {
                                 if (dl != 0.0f) loc.push_back({dv[dj].mol_id, dl});
                                 ++dj;
                             }
@@ -702,7 +708,7 @@ public:
             for (const auto& loc : tl_bd) {
                 for (const auto& [mid, dl] : loc) base_diff_fp[mid] += std::llround(std::clamp((double)dl, -1e6, 1e6) * kLlrScaleF);
             }
-            std::vector<std::vector<Difference>>().swap(canon_diffs);
+            for (auto& ek : kinds) std::vector<std::vector<Difference>>().swap(ek.differences);
             carina::trim_heap();
 
             // Compact lazy table over distinct observed (kind, version) pairs (< 20 MB RAM; -40 nat pruned!).
@@ -1297,10 +1303,10 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
                 };
                 auto same = [&] {
                     if (++equal != 2 || from_u < 0) return;
-                    Difference d{at.cid, base_pos(at.cid, (size_t)from_u), 0, 0, {}, mhash, 0};
+                    Difference d{}; d.cid = at.cid; d.at = base_pos(at.cid, (size_t)from_u); d.mol_hash = mhash;
                     const uint32_t bases = base_pos(at.cid, (size_t)u) - d.at;
                     size_t m = 0;
-                    for (int32_t k = from_v; k < v; ++k) for (uint16_t j = 0; j < R.runs[(size_t)k]; ++j, ++m) if (m < Difference::kLongest) d.seq[m] = R.bases[(size_t)k];
+                    for (int32_t k = from_v; k < v; ++k) for (uint16_t j = 0; j < R.runs[(size_t)k]; ++j, ++m) if (m < Difference::kLongest) d.set_base(m, R.bases[(size_t)k]);
                     from_u = -1;
                     if (bases > Difference::kLongest || m > Difference::kLongest || d.at < (uint32_t)ReadErrors::kBeside || d.at + bases + (uint32_t)ReadErrors::kBeside > contig_raw_len[at.cid] || 2 * here() < kWhole) return;
                     d.n = (uint8_t)bases;
@@ -1636,8 +1642,7 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
             if (a.at != b.at) return a.at < b.at;
             if (a.n != b.n) return a.n < b.n;
             if (a.m != b.m) return a.m < b.m;
-            const int cmp = std::memcmp(a.seq.data(), b.seq.data(), a.m);
-            if (cmp != 0) return cmp < 0;
+            if (a.seq_w != b.seq_w) return a.seq_w < b.seq_w;
             return a.mol_hash < b.mol_hash;
         });
         constexpr size_t kDiffSlices = 64u;
@@ -1716,6 +1721,7 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
     VersionLaw law;
     law.judge(judged, std::move(elsewhere), contigs, nt, n_mols, mol_tie.empty() ? nullptr : mol_tie.data());
     std::vector<uint8_t>().swap(mol_tie);
+    carina::trim_heap();
     size_t n_changed = 0;
     #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1) reduction(+:n_changed)
     for (size_t c = 0; c < C; ++c) {

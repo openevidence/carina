@@ -439,6 +439,20 @@ inline Evidence contacts(Weights& graph, size_t n, int word,
     Evidence result;
     if (counts.empty()) return result;
     const auto blocks = arms(n, graph);
+    // Once each 1n locus has paired its homologous alleles in `blocks`, any remaining negative (non-walk)
+    // doubleton k-mer link between two distinct multi-contig allelic blocks is a 2-locus paralogous repeat
+    // (segmental duplication), occurring in cis and trans with equal 1/2 prior symmetry.
+    std::vector<size_t> block_sz(n, 0);
+    for (size_t u = 0; u < n; ++u) ++block_sz[blocks.anchor[u]];
+    for (auto it = graph.begin(); it != graph.end(); ) {
+        const auto [u, v] = it->first;
+        if (it->second < 0 && blocks.anchor[u] != blocks.anchor[v] &&
+            block_sz[blocks.anchor[u]] >= 2 && block_sz[blocks.anchor[v]] >= 2) {
+            it = graph.erase(it);
+        } else {
+            ++it;
+        }
+    }
     std::map<Pair, Table> tables;
     for (const auto& [key, count] : counts) {
         size_t i = key >> 32, j = (uint32_t)key;

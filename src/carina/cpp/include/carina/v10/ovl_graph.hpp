@@ -95,7 +95,21 @@ static inline float shared_places(const carina_ext::FastAln& a, const std::strin
         for (const uint32_t c : a.cigar) {
             const uint32_t op = c & 3u;
             const int32_t len = (int32_t)(c >> 2);
-            for (int32_t k = 0; k < (op == 1u ? 1 : len); ++k) if (op != 0u || u[(size_t)(i + k)] != v[(size_t)(j + k)]) diffs.push_back(i + k);
+            if (op == 0u) {
+                int32_t k = 0;
+                while (k + 8 <= len) {
+                    uint64_t xu, xv;
+                    std::memcpy(&xu, u.data() + i + k, 8);
+                    std::memcpy(&xv, v.data() + j + k, 8);
+                    if (xu != xv) {
+                        for (int b = 0; b < 8; ++b) if (u[(size_t)(i + k + b)] != v[(size_t)(j + k + b)]) diffs.push_back(i + k + b);
+                    }
+                    k += 8;
+                }
+                for (; k < len; ++k) if (u[(size_t)(i + k)] != v[(size_t)(j + k)]) diffs.push_back(i + k);
+            } else {
+                for (int32_t k = 0; k < (op == 1u ? 1 : len); ++k) diffs.push_back(i + k);
+            }
             if (op != 1u) i += len;
             if (op != 2u) j += len;
         }
@@ -110,15 +124,17 @@ static inline float shared_places(const carina_ext::FastAln& a, const std::strin
     return rare.known() ? (float)rare.low[2] : 0.0f;
 }
 
-// Crash-safe, lo-range-sharded anonymous spill buffer for OVL intermediate records.
-// Uses open+unlink anonymous files in tmp_dir when N >= 65536 so HpcIndex and vote/edge
-// buffers never coexist in RAM; falls back to in-RAM vectors for small graphs or empty tmp_dir.
+// RAII lo-range-sharded spill buffer for OVL intermediate records.
+// Keeps named spill files alive until close/release (safe on local disk, NFS, and object-store FUSE mounts)
+// and unlinks every shard on release or destruction; falls back to in-RAM vectors for small graphs or empty tmp_dir.
 namespace ovl_detail {
 template <typename T, size_t S = 16>
 struct ShardedSpill {
     std::array<std::mutex, S> mu;
     std::array<int, S> fds;
+    std::array<std::string, S> paths;
     std::array<uint64_t, S> counts{};
+    std::array<uint64_t, S> bytes_written{}, bytes_advised{};
     std::array<std::vector<T>, S> mem;
     std::atomic<bool> io_err{false};
     bool on_disk = false;
@@ -129,14 +145,14 @@ struct ShardedSpill {
     ShardedSpill& operator=(const ShardedSpill&) = delete;
 
     void init(const std::string& tmp_dir, const char* tag, bool use_disk) {
-        on_disk = false;
+        close_all();
         if (!use_disk || tmp_dir.empty()) return;
         for (size_t s = 0; s < S; ++s) {
             std::string p = tmp_dir + "/ovl_" + tag + "_" + std::to_string(s) + "_" + std::to_string((long)::getpid()) + ".tmp";
             int fd = ::open(p.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
             if (fd < 0) { close_all(); return; }
-            ::unlink(p.c_str());
             fds[s] = fd;
+            paths[s] = std::move(p);
         }
         on_disk = true;
     }
@@ -162,6 +178,13 @@ struct ShardedSpill {
             rem -= (size_t)w;
         }
         counts[s] += (uint64_t)buf.size();
+        bytes_written[s] += buf.size() * sizeof(T);
+#if defined(__linux__)
+        if (bytes_written[s] - bytes_advised[s] >= (16ULL << 20)) {
+            (void)::posix_fadvise(fds[s], (off_t)bytes_advised[s], (off_t)(bytes_written[s] - bytes_advised[s]), POSIX_FADV_DONTNEED);
+            bytes_advised[s] = bytes_written[s];
+        }
+#endif
     }
 
     void read_and_release(size_t s, std::vector<T>& out) {
@@ -171,16 +194,25 @@ struct ShardedSpill {
             return;
         }
         const uint64_t n = counts[s];
-        if (n == 0 || fds[s] < 0) {
+        auto release_one = [&]() noexcept {
             if (fds[s] >= 0) { ::close(fds[s]); fds[s] = -1; }
+            if (!paths[s].empty()) { ::unlink(paths[s].c_str()); paths[s].clear(); }
+        };
+        if (n == 0) {
+            release_one();
             return;
+        }
+        if (fds[s] < 0) {
+            io_err.store(true, std::memory_order_relaxed);
+            release_one();
+            throw std::runtime_error("OVL spill shard " + std::to_string(s) + " descriptor is closed");
         }
         out.resize((size_t)n);
         if (::lseek(fds[s], 0, SEEK_SET) < 0) {
             io_err.store(true, std::memory_order_relaxed);
             out.clear();
-            ::close(fds[s]); fds[s] = -1;
-            return;
+            release_one();
+            throw std::runtime_error("Failed seeking OVL spill shard " + std::to_string(s));
         }
         char* p = reinterpret_cast<char*>(out.data());
         size_t rem = (size_t)n * sizeof(T);
@@ -190,7 +222,8 @@ struct ShardedSpill {
                 if (r < 0 && errno == EINTR) continue;
                 io_err.store(true, std::memory_order_relaxed);
                 out.clear();
-                break;
+                release_one();
+                throw std::runtime_error("Failed reading OVL spill shard " + std::to_string(s));
             }
             p += r;
             rem -= (size_t)r;
@@ -198,8 +231,7 @@ struct ShardedSpill {
 #ifdef POSIX_FADV_DONTNEED
         ::posix_fadvise(fds[s], 0, 0, POSIX_FADV_DONTNEED);
 #endif
-        ::close(fds[s]);
-        fds[s] = -1;
+        release_one();
     }
 
     uint64_t total_count() const noexcept {
@@ -211,6 +243,7 @@ struct ShardedSpill {
     void close_all() noexcept {
         for (size_t s = 0; s < S; ++s) {
             if (fds[s] >= 0) { ::close(fds[s]); fds[s] = -1; }
+            if (!paths[s].empty()) { ::unlink(paths[s].c_str()); paths[s].clear(); }
             std::vector<T>().swap(mem[s]);
         }
         on_disk = false;
@@ -344,7 +377,7 @@ static inline OvlGraph discover_overlaps(
         return std::minmax({one, other});
     };
     (void)nt;
-    constexpr size_t kOvlShards = 16;
+    constexpr size_t kOvlShards = 64;
     const uint32_t shard_span = (uint32_t)((N + kOvlShards - 1) / kOvlShards);
     auto shard_of = [&](uint32_t lo) noexcept -> size_t {
         return shard_span > 0 ? std::min<size_t>(kOvlShards - 1, (size_t)(lo / shard_span)) : 0u;
@@ -641,18 +674,25 @@ static inline OvlGraph discover_overlaps(
 
             size_t n_alns_used = 0;
             aln_bkt.clear();
+            std::vector<int8_t> p1_state; // 0 = untried, 1 = aligned in s1 cache, -1 = failed (100% bit-exact reuse!)
+            size_t p1_hit_idx = cgroups.size();
             if (!second && !all_compared) {
-                // Zero-allocation Pass-1 containment precheck (100.000% bit-exact!):
-                // When `!second && !all_compared`, read `u` discards all Pass-1 work unless `!u_conts.empty()`.
-                // Check ONLY candidates capable of containing `u` (`rank[v] < ru && !opp_trio`), breaking on the first hit!
                 bool any_cont = false;
-                for (const auto& cg : cgroups) {
+                p1_state.assign(cgroups.size(), 0);
+                for (size_t ci = 0; ci < cgroups.size(); ++ci) {
+                    const auto& cg = cgroups[ci];
                     const uint8_t tv = store.meta[cg.v].trio_hap;
                     if (rank[cg.v] >= ru || (tu_u != 0u && tv != 0u && tu_u != tv)) continue;
                     bool is_u_in_v = false;
-                    if (eval_cg(cg, s1_rv, s1_aln, is_u_in_v) && is_u_in_v) {
-                        any_cont = true;
-                        break;
+                    if (eval_cg(cg, s1_rv, s1_aln, is_u_in_v)) {
+                        if (is_u_in_v) {
+                            any_cont = true;
+                            p1_state[ci] = 1;
+                            p1_hit_idx = ci;
+                            break;
+                        }
+                    } else {
+                        p1_state[ci] = -1;
                     }
                 }
                 if (!any_cont) {
@@ -661,11 +701,18 @@ static inline OvlGraph discover_overlaps(
                     continue;
                 }
             }
-            for (const auto& cg : cgroups) {
+            for (size_t ci = 0; ci < cgroups.size(); ++ci) {
+                if (!p1_state.empty() && p1_state[ci] == -1) continue;
+                const auto& cg = cgroups[ci];
                 if (n_alns_used == nb_rles.size()) nb_rles.emplace_back();
                 if (n_alns_used == alns.size()) alns.emplace_back();
                 bool dummy = false;
-                if (!eval_cg(cg, nb_rles[n_alns_used], alns[n_alns_used], dummy)) continue;
+                if (ci == p1_hit_idx) {
+                    std::swap(nb_rles[n_alns_used], s1_rv);
+                    std::swap(alns[n_alns_used], s1_aln);
+                } else if (!eval_cg(cg, nb_rles[n_alns_used], alns[n_alns_used], dummy)) {
+                    continue;
+                }
                 aln_bkt.push_back(cg.bkt);
                 ++n_alns_used;
             }
@@ -835,12 +882,12 @@ static inline OvlGraph discover_overlaps(
 
     auto parallel_sort_det = [&](auto& vec, auto cmp) {
         const size_t n = vec.size();
-        const int pnt = std::min<int>(std::max(1, n_threads), 16);
+        const int pnt = std::min<int>(std::max(1, n_threads), 64);
         if (pnt <= 1 || n < 65536u) {
             std::sort(vec.begin(), vec.end(), cmp);
             return;
         }
-        std::array<size_t, 17> b_off{};
+        std::array<size_t, 65> b_off{};
         for (int t = 0; t <= pnt; ++t) b_off[(size_t)t] = ((size_t)t * n) / (size_t)pnt;
         #pragma omp parallel for num_threads(pnt) schedule(static, 1)
         for (int t = 0; t < pnt; ++t) {
@@ -904,6 +951,8 @@ static inline OvlGraph discover_overlaps(
     ovl_detail::ShardedSpill<ContCand, kOvlShards> sp_ucont;
     sp_ucont.init(tmp_dir, "ucont", use_ovl_spill);
     std::array<std::vector<ContCand>, kOvlShards> ucont_buf;
+    store.release_page_cache();
+    carina::trim_heap();
     std::vector<OvlEdge> all_dov;
     all_dov.reserve((size_t)sp_dov.total_count() / 2 + 1024);
 

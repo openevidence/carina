@@ -5,6 +5,7 @@
 #include "carina/v10/string_graph.hpp"
 #include "carina/v10/polish.hpp"
 #include "carina/v10/kmer_spectrum.hpp"
+#include "carina/v10/checkpoint.hpp"
 
 #include <array>
 #include <map>
@@ -229,6 +230,60 @@ static bool test_unconfirmed_ends_are_cut(const std::string& dir) {
 }
 
 
+static bool test_packed_read_store_mmap_vs_pread_bit_exact() {
+    const auto td = std::filesystem::temp_directory_path();
+    const std::string p_mm = (td / ("carina_test_mm_" + std::to_string(::getpid()) + ".2bit")).string();
+    const std::string p_pr = (td / ("carina_test_pr_" + std::to_string(::getpid()) + ".2bit")).string();
+    const std::string p_cp = (td / ("carina_test_cp_" + std::to_string(::getpid()) + ".2bit")).string();
+    std::vector<std::string> seqs = {
+        "ACGTTTTAAACCCGGGATTTTCCCGGGAACGTACGTTTAAA",
+        std::string(600, 'A') + "CGTACGT" + std::string(400, 'G') + "TTAA",
+        "TGCATGCAACGTTTTCCCGGGAAATTTCCCGGG",
+    };
+    carina_ext::PackedReadStore s_mm, s_pr;
+    if (!s_mm.open_for_write(p_mm, true) || !s_pr.open_for_write(p_pr, true)) return false;
+    s_pr.set_stream_threshold(1u); // Force pread streaming mode even on tiny store!
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        std::vector<uint8_t> bytes;
+        const uint32_t rle_len = carina_ext::pack_dna_2bit(seqs[i], bytes);
+        std::vector<uint8_t> qcls(rle_len, 3u);
+        for (uint32_t j = 0; j < rle_len; j += 7u) qcls[j] = (uint8_t)(j % 3u);
+        const bool wq = carina_ext::pack_quality(qcls, bytes);
+        const auto h = carina_ext::fast_hash_seq128(seqs[i]);
+        s_mm.append_packed(bytes.data(), bytes.size(), (uint32_t)seqs[i].size(), rle_len, 30.0f, 0, false, h, 0, wq);
+        s_pr.append_packed(bytes.data(), bytes.size(), (uint32_t)seqs[i].size(), rle_len, 30.0f, 0, false, h, 0, wq);
+    }
+    if (!s_mm.finalize_and_mmap(true) || !s_pr.finalize_and_mmap(true)) return false;
+    if (s_mm.is_streaming() || !s_pr.is_streaming() || s_mm.size() != s_pr.size()) return false;
+    for (uint32_t rid = 0; rid < s_mm.size(); ++rid) {
+        if (!s_mm.same_seq_packed(rid, s_pr, rid) || !s_pr.same_seq_packed(rid, s_mm, rid)) return false;
+        std::string a, b, ra, rb;
+        s_mm.decode_seq(rid, a); s_pr.decode_seq(rid, b); if (a != b) return false;
+        s_mm.decode_seq_rc(rid, ra); s_pr.decode_seq_rc(rid, rb); if (ra != rb) return false;
+        carina::RLESeq ea, eb, rea, reb;
+        s_mm.decode_rle(rid, ea); s_pr.decode_rle(rid, eb);
+        if (ea.bases != eb.bases || ea.runs != eb.runs) return false;
+        s_mm.decode_rle_rc(rid, rea); s_pr.decode_rle_rc(rid, reb);
+        if (rea.bases != reb.bases || rea.runs != reb.runs) return false;
+        for (bool rc : {false, true}) {
+            const auto qa = s_mm.quality(rid, rc), qb = s_pr.quality(rid, rc);
+            if (qa.n != qb.n || qa.bytes() != qb.bytes()) return false;
+            for (size_t t = 0; t < qa.n; ++t) if (qa[t] != qb[t]) return false;
+        }
+    }
+    carina_ext::PackedReadStore s_cp;
+    if (!s_cp.open_for_write(p_cp, true)) return false;
+    for (uint32_t rid = 0; rid < s_pr.size(); ++rid) s_cp.append_read(s_pr, rid);
+    if (!s_cp.finalize_and_mmap(false)) return false;
+    for (uint32_t rid = 0; rid < s_mm.size(); ++rid) {
+        if (!s_cp.same_seq_packed(rid, s_mm, rid)) return false;
+        const auto qa = s_mm.quality(rid, false), qc = s_cp.quality(rid, false);
+        if (qa.n != qc.n || qa.bytes() != qc.bytes()) return false;
+        for (size_t t = 0; t < qa.n; ++t) if (qa[t] != qc[t]) return false;
+    }
+    std::cout << "[test_packed_read_store_mmap_vs_pread_bit_exact] -> PASS\n";
+    return true;
+}
 
 static bool test_shown_versions_kLongest48_and_bg_diff_mol_llr() {
     using namespace carina::v10::detail;
@@ -286,16 +341,16 @@ static bool test_shown_versions_kLongest48_and_bg_diff_mol_llr() {
         Difference ld;
         ld.cid = 0; ld.at = 399; ld.n = 40; ld.m = 39;
         ld.mol_hash = mh_p; ld.mol_id = mid_p;
-        ld.seq[0] = 'C';
-        for (size_t j = 1; j < 38; ++j) ld.seq[j] = 'A';
-        ld.seq[38] = 'G';
+        ld.set_base(0, 'C');
+        for (size_t j = 1; j < 38; ++j) ld.set_base(j, 'A');
+        ld.set_base(38, 'G');
         ew.differences[0].push_back(ld);
         // 20 background G5->G4 diffs on strand-+ molecules (testing update_mol_llr reads canon_diffs!)
         for (int k = 0; k < 20; ++k) {
             Difference bd;
             bd.cid = 0; bd.at = (uint32_t)(600 + k * 100); bd.n = 5; bd.m = 4;
             bd.mol_hash = mh_p; bd.mol_id = mid_p;
-            std::memcpy(bd.seq.data(), "GGGG", 4);
+            for (size_t j = 0; j < 4; ++j) bd.set_base(j, 'G');
             ew.differences[0].push_back(bd);
         }
     }
@@ -319,59 +374,108 @@ static bool test_shown_versions_kLongest48_and_bg_diff_mol_llr() {
     return ok;
 }
 
-static bool test_packed_read_store_mmap_vs_pread_bit_exact() {
-    const auto td = std::filesystem::temp_directory_path();
-    const std::string p_mm = (td / ("carina_test_mm_" + std::to_string(::getpid()) + ".2bit")).string();
-    const std::string p_pr = (td / ("carina_test_pr_" + std::to_string(::getpid()) + ".2bit")).string();
-    const std::string p_cp = (td / ("carina_test_cp_" + std::to_string(::getpid()) + ".2bit")).string();
-    std::vector<std::string> seqs = {
-        "ACGTTTTAAACCCGGGATTTTCCCGGGAACGTACGTTTAAA",
-        std::string(600, 'A') + "CGTACGT" + std::string(400, 'G') + "TTAA",
-        "TGCATGCAACGTTTTCCCGGGAAATTTCCCGGG",
+// Votes that go through the shards on disk come back as they were, the lengths of runs learned from two shards at a time are those
+// learned from all votes at once, and a shard that cannot be read is an error, never an empty one.
+static bool test_polish_spill_is_exact_and_fails_closed() {
+    using detail::VoteMap, detail::RangeVotes;
+    constexpr size_t kTiles = 70;
+    const auto shard_of = [](size_t tile) { return tile * detail::kPolShards / kTiles; };
+    std::mt19937_64 rng(11);
+    VoteMap all;
+    const std::string dir = (std::filesystem::temp_directory_path() / ("carina_polvt_test_" + std::to_string((long)::getpid()))).string();
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto same = [](const VoteMap& a, const VoteMap& b) {
+        auto of = [](const RangeVotes& v) {
+            std::vector<uint64_t> all;
+            for (const auto& s : v.spans) all.insert(all.end(), {s.first, s.last, s.weight});
+            for (const auto& e : v.exceptions) all.insert(all.end(), {e.pos, e.run, e.code, e.weight});
+            for (const auto& o : v.insertions.obs) all.insert(all.end(), {o.pos_key, o.tok_off, o.len, o.wq, o.first});
+            all.insert(all.end(), v.insertions.bases.begin(), v.insertions.bases.end());
+            all.insert(all.end(), v.insertions.runs.begin(), v.insertions.runs.end());
+            return all;
+        };
+        return a.size() == b.size() && std::all_of(a.begin(), a.end(), [&](const auto& x) { return b.count(x.first) && of(x.second) == of(b.at(x.first)); });
     };
-    carina_ext::PackedReadStore s_mm, s_pr;
-    if (!s_mm.open_for_write(p_mm, true) || !s_pr.open_for_write(p_pr, true)) return false;
-    s_pr.set_stream_threshold(1u); // Force pread streaming mode even on tiny store!
-    for (size_t i = 0; i < seqs.size(); ++i) {
-        std::vector<uint8_t> bytes;
-        const uint32_t rle_len = carina_ext::pack_dna_2bit(seqs[i], bytes);
-        std::vector<uint8_t> qcls(rle_len, 3u);
-        for (uint32_t j = 0; j < rle_len; j += 7u) qcls[j] = (uint8_t)(j % 3u);
-        const bool wq = carina_ext::pack_quality(qcls, bytes);
-        const auto h = carina_ext::fast_hash_seq128(seqs[i]);
-        s_mm.append_packed(bytes.data(), bytes.size(), (uint32_t)seqs[i].size(), rle_len, 30.0f, 0, false, h, 0, wq);
-        s_pr.append_packed(bytes.data(), bytes.size(), (uint32_t)seqs[i].size(), rle_len, 30.0f, 0, false, h, 0, wq);
-    }
-    if (!s_mm.finalize_and_mmap(true) || !s_pr.finalize_and_mmap(true)) return false;
-    if (s_mm.is_streaming() || !s_pr.is_streaming() || s_mm.size() != s_pr.size()) return false;
-    for (uint32_t rid = 0; rid < s_mm.size(); ++rid) {
-        if (!s_mm.same_seq_packed(rid, s_pr, rid) || !s_pr.same_seq_packed(rid, s_mm, rid)) return false;
-        std::string a, b, ra, rb;
-        s_mm.decode_seq(rid, a); s_pr.decode_seq(rid, b); if (a != b) return false;
-        s_mm.decode_seq_rc(rid, ra); s_pr.decode_seq_rc(rid, rb); if (ra != rb) return false;
-        carina::RLESeq ea, eb, rea, reb;
-        s_mm.decode_rle(rid, ea); s_pr.decode_rle(rid, eb);
-        if (ea.bases != eb.bases || ea.runs != eb.runs) return false;
-        s_mm.decode_rle_rc(rid, rea); s_pr.decode_rle_rc(rid, reb);
-        if (rea.bases != reb.bases || rea.runs != reb.runs) return false;
-        for (bool rc : {false, true}) {
-            std::vector<uint8_t> qa_buf, qb_buf; const auto qa = s_mm.quality(rid, rc, qa_buf), qb = s_pr.quality(rid, rc, qb_buf);
-            if (qa.n != qb.n || qa.bytes() != qb.bytes()) return false;
-            for (size_t t = 0; t < qa.n; ++t) if (qa[t] != qb[t]) return false;
+    bool exact = true, refused = false, learned = true, on_disk = false;
+    {
+        detail::PolSpillShards spill;
+        spill.init(dir, true);
+        on_disk = spill.active && std::filesystem::exists(spill.paths[0]);
+        for (int part = 0; part < 3; ++part) for (size_t tile = 0; tile < kTiles; ++tile) { // several records of every tile
+            RangeVotes v;
+            v.spans.push_back({(uint16_t)part, (uint16_t)(100 + part), 16});
+            for (uint16_t p = 0; p < 400; ++p) {
+                const int length = 1 + (int)((p * 7 + tile) % 14), shown = std::max(1, length + (int)(rng() % 6) - 4);
+                v.exceptions.push_back({p, (uint16_t)shown, (uint8_t)(p % 4), (uint8_t)(1 + rng() % 16)});
+            }
+            v.insertions.obs.push_back({tile, 0, 2, 16, (uint16_t)part});
+            v.insertions.bases = {1, 2};
+            v.insertions.runs = {(uint16_t)(3 + part), 4};
+            std::vector<uint8_t> record;
+            detail::PolSpillShards::put(record, tile, v);
+            spill.append(shard_of(tile), record);
+            auto& to = all[tile];
+            to.spans.insert(to.spans.end(), v.spans.begin(), v.spans.end());
+            to.exceptions.insert(to.exceptions.end(), v.exceptions.begin(), v.exceptions.end());
+            for (auto o : v.insertions.obs) { o.tok_off += to.insertions.bases.size(); to.insertions.obs.push_back(o); }
+            to.insertions.bases.insert(to.insertions.bases.end(), v.insertions.bases.begin(), v.insertions.bases.end());
+            to.insertions.runs.insert(to.insertions.runs.end(), v.insertions.runs.begin(), v.insertions.runs.end());
         }
+        VoteMap back, window;
+        exact = spill.load_window(0, detail::kPolShards, back, false) && same(all, back);
+
+        auto runs_of = [](const VoteMap& votes) {
+            return [&votes](uint64_t block, const auto& wanted, const auto& visit) {
+                std::map<uint16_t, std::map<int32_t, uint32_t>> shown;
+                std::map<uint16_t, uint8_t> base;
+                for (const auto& e : votes.at((size_t)block).exceptions) { shown[e.pos][e.run] += e.weight; base[e.pos] = e.code; }
+                for (const auto& [pos, lengths] : shown) {
+                    const uint64_t i = block * RunLengthModel::kBlock + pos;
+                    if (!wanted(i)) continue;
+                    std::vector<RunObservation> o;
+                    for (const auto& [length, weight] : lengths) o.push_back({length, weight});
+                    visit(i, base[pos], o, 1 + (int)((pos * 7 + block) % 14));
+                }
+            };
+        };
+        RunLengthModel at_once, by_shard;
+        at_once.learn(kTiles, runs_of(all), 2);
+        by_shard.learn_sharded(kTiles, detail::kPolShards, shard_of, [&](size_t from, size_t to) {
+            if (!spill.load_window(from, to, window, false)) throw std::runtime_error("shard");
+        }, runs_of(window), 2);
+        for (uint8_t base = 0; base < 4; ++base) for (int a = 1; a < 20; ++a) for (int b = a + 1; b < 20; ++b) for (int now : {0, a, b}) {
+            const std::vector<RunObservation> o{{a, 16u}, {b, 32u}};
+            int64_t x = 0, y = 0;
+            learned = learned && at_once.call(base, o, now, &x) == by_shard.call(base, o, now, &y) && x == y;
+        }
+        ::close(spill.fds[3]);
+        spill.fds[3] = -1;
+        refused = !spill.load_window(2, 4, window, false);
     }
-    carina_ext::PackedReadStore s_cp;
-    if (!s_cp.open_for_write(p_cp, true)) return false;
-    for (uint32_t rid = 0; rid < s_pr.size(); ++rid) s_cp.append_read(s_pr, rid);
-    if (!s_cp.finalize_and_mmap(false)) return false;
-    for (uint32_t rid = 0; rid < s_mm.size(); ++rid) {
-        if (!s_cp.same_seq_packed(rid, s_mm, rid)) return false;
-        std::vector<uint8_t> qa_buf2, qc_buf2; const auto qa = s_mm.quality(rid, false, qa_buf2), qc = s_cp.quality(rid, false, qc_buf2);
-        if (qa.n != qc.n || qa.bytes() != qc.bytes()) return false;
-        for (size_t t = 0; t < qa.n; ++t) if (qa[t] != qc[t]) return false;
+    const bool gone = std::filesystem::is_empty(dir);
+    std::filesystem::remove_all(dir);
+    const bool ok = on_disk && exact && learned && refused && gone;
+    std::cout << "[test_polish_spill_is_exact_and_fails_closed] disk=" << on_disk << " exact=" << exact << " learned=" << learned
+              << " refused=" << refused << " gone=" << gone << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
+// A vector that says it is longer than its file is not read, and nothing is allocated for it.
+static bool test_checkpoint_vector_is_bounded() {
+    bool ok = true;
+    for (const uint64_t n : {3ULL, 4ULL, 0x00FFFFFFFFFFFFFFULL, ~0ULL}) {
+        const std::string path = (std::filesystem::temp_directory_path() / ("carina_ckpt_test_" + std::to_string((long)::getpid()))).string();
+        FILE* fp = std::fopen(path.c_str(), "wb+");
+        const std::array<uint32_t, 3> some{1, 2, 3};
+        std::vector<uint32_t> v;
+        ok = ok && fp && CkptIO::wr_pod(fp, n) && CkptIO::wr_pod(fp, some) && std::fseek(fp, 0, SEEK_SET) == 0
+                && CkptIO::rd_vec(fp, v) == (n == 3) && v.size() == (n == 3 ? 3u : 0u);
+        if (fp) std::fclose(fp);
+        std::filesystem::remove(path);
     }
-    std::cout << "[test_packed_read_store_mmap_vs_pread_bit_exact] -> PASS\n";
-    return true;
+    std::cout << "[test_checkpoint_vector_is_bounded] -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
 }
 
 int main(int argc, char** argv) {
@@ -2542,5 +2646,43 @@ int main(int argc, char** argv) {
                   << " ok=" << (int)ok_str_collapse << " -> " << (ok_str_collapse ? "PASS" : "FAIL") << "\n";
     }
 
-    return (ok_pieces && ok1 && ok2 && ok_drop && ok_short && ok_poa && ok_dip && ok_shadow && ok_same_dup && ok_flip2 && ok_lowcov && ok_tie3 && ok_per_read && ok_unif && ok_rc_sym && ok_decoy && ok_rbud && ok_rec_post && ok_compact && ok_nsplit && ok_spec && ok_poa_rc && ok_mem && ok_yak && ok_spec_par && ok_cl && ok_poa_m3 && ok_hp_6d && ok_poa_unequal && ok_poa_hp2_10v14 && ok_ovl_evict && ok_span_cont && ok_circ_pol && ok_str_collapse && test_packed_read_store_mmap_vs_pread_bit_exact() && test_shown_versions_kLongest48_and_bg_diff_mol_llr()) ? 0 : 1;
+
+    // Regression test: ShardedSpill keeps named spill files alive until close/release (safe on FUSE/NFS),
+    // unlinks every shard cleanly on release/destruction, and fails closed (throws) on read/seek I/O error.
+    bool ok_spill_fail_closed = false;
+    {
+        const std::string sdir = (std::filesystem::temp_directory_path() / ("carina_spill_test_" + std::to_string((long)::getpid()))).string();
+        std::filesystem::remove_all(sdir);
+        std::filesystem::create_directories(sdir);
+        bool named_alive = false, rt_exact = false, unlinked_after = false, threw_on_err = false;
+        {
+            carina::v10::ovl_detail::ShardedSpill<uint64_t, 4> sp;
+            sp.init(sdir, "unit", true);
+            named_alive = sp.on_disk && !sp.paths[0].empty() && std::filesystem::exists(sp.paths[0]);
+            std::vector<uint64_t> in_v = {11ULL, 22ULL, 33ULL, 44ULL};
+            sp.append(0, in_v);
+            std::vector<uint64_t> out_v;
+            sp.read_and_release(0, out_v);
+            rt_exact = (out_v == in_v);
+            unlinked_after = sp.paths[0].empty();
+            // Inject I/O error on shard 1 (closed fd with nonzero count -> must throw, never return empty!)
+            sp.append(1, in_v);
+            ::close(sp.fds[1]);
+            try {
+                sp.read_and_release(1, out_v);
+            } catch (const std::runtime_error&) {
+                threw_on_err = true;
+            }
+        }
+        size_t leftover = 0;
+        for (const auto& _e : std::filesystem::directory_iterator(sdir)) { (void)_e; ++leftover; }
+        std::filesystem::remove_all(sdir);
+        ok_spill_fail_closed = named_alive && rt_exact && unlinked_after && threw_on_err && (leftover == 0);
+        std::cout << "[test_ovl_spill_raii_cleanup_and_fail_closed] alive=" << (int)named_alive
+                  << " rt=" << (int)rt_exact << " unlinked=" << (int)unlinked_after
+                  << " threw=" << (int)threw_on_err << " leftover=" << leftover
+                  << " -> " << (ok_spill_fail_closed ? "PASS" : "FAIL") << "\n";
+    }
+
+    return (ok_pieces && ok1 && ok2 && ok_drop && ok_short && ok_poa && ok_dip && ok_shadow && ok_same_dup && ok_flip2 && ok_lowcov && ok_tie3 && ok_per_read && ok_unif && ok_rc_sym && ok_decoy && ok_rbud && ok_rec_post && ok_compact && ok_nsplit && ok_spec && ok_poa_rc && ok_mem && ok_yak && ok_spec_par && ok_cl && ok_poa_m3 && ok_hp_6d && ok_poa_unequal && ok_poa_hp2_10v14 && ok_ovl_evict && ok_span_cont && ok_circ_pol && ok_str_collapse && test_packed_read_store_mmap_vs_pread_bit_exact() && test_shown_versions_kLongest48_and_bg_diff_mol_llr() && ok_spill_fail_closed && test_polish_spill_is_exact_and_fails_closed() && test_checkpoint_vector_is_bounded()) ? 0 : 1;
 }

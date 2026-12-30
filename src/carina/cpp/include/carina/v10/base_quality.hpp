@@ -32,6 +32,7 @@ struct SeenQualities {
 
 class QualityLaw {
 public:
+    friend struct CkptIO;
     // How much likelier (nats) are the qualities at a place if the bases that show an allele are errors than if it is a variant,
     // that is if these and the `others` are right?
     float doubt(const QualityCounts& shown, const QualityCounts& others) const {
@@ -87,6 +88,7 @@ public:
 private:
     class Urn {
     public:
+        friend struct CkptIO;
         std::array<double, 4> balls{2.5, 2.5, 2.5, 2.5};
         Urn() { tabulate(0); }
         explicit Urn(const std::map<QualityCounts, double>& seen) {

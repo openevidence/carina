@@ -2,6 +2,43 @@
 
 All notable changes to CARINA. Numbers come from the verified paired benchmarks of each release.
 
+## v1.5.0 (2026-12-29)
+
+### Added
+- **Post-Polish, Post-Hi-C GFA 1.0, Standard Ecosystem Tags, Bandage `--gfa-noseq`, Per-Haplotype GFA, & `A` Read-Tiling Lines (`gfa_io.hpp`, `main.cpp`, `assembler.py`, `cli.py`):** Emits `--gfa` strictly after Stage D polishing and Stage E Hi-C phasing so every GFA `S` segment matches the polished FASTA with zero base/homopolymer diffs and carries `LN:i:`, `rd:i:`, `KC:i:`, `dp:f:`, `cc:i:`, and `hp:i:` tags plus `A` read-tiling lines; adds `--gfa-noseq`, `--gfa-hap1`, and `--gfa-hap2`.
+- **Native Streaming BAM/uBAM & Parallel BGZF for `--ul` and `--h1`/`--h2` (`ul_hic_hooks.hpp`, `main.cpp`):** Unifies UL and Hi-C ingestion on `carina::v10::ReadFile`, removing BAM rejection and single-threaded `gzopen`.
+- **Deterministic Stage B + Stage C Checkpoint / Resume (`checkpoint.hpp`, `main.cpp`, `assembler.py`, `cli.py`):** `--checkpoint-dir` persists input-fingerprint-verified Stage B (`ec_state.bin` + `.2bit` stores) and Stage C (`ovl_state.bin`), skipping EC and OVL on resume with identical FASTA parity. Both stages are keyed on the reads and on the parental inputs (which files, and which parent), 64-bit digests cover the state files and every `.2bit` store, and a checkpoint that is stale, truncated or altered is rebuilt. Ultra-deep libraries that were thinned resume as well. Input from a pipe turns checkpointing off with a notice, as does thinning with one parent only.
+- **Unbounded Affinity-Aware Default Threads & Live `stderr` Streaming (`assembler.py`, `cli.py`, `main.cpp`):** Removes the silent 16-core cap (defaults to full `os.sched_getaffinity(0)` / `omp_get_max_threads()`) and streams stage progress line-by-line via `Popen` (`--quiet` optional).
+- **Native `.fa.gz` Output, Zero-Re-Read Stats, Multi-Lane Illumina PE, & One-Shot FIFO / `<(...)` Support (`gfa_io.hpp`, `carina_short_multik.hpp`, `main.cpp`, `assembler.py`):** Writes RFC-1952 gzipped FASTA natively when output ends in `.gz`, reads summary stats straight from `stats.json`, accepts comma-separated multi-lane R1/R2 lists with and without long reads (in a hybrid run the `--reads2` files are the mates of the last `--reads` files, lane by lane, and unequal read counts are an error), and spools one-shot pipes/FIFOs for every input flag, into `--tmp-dir` where it is given.
+- **Exact `part_of_chromosome()` Loop Bar, Zero-Malloc Intrusive-List Dial `O(m)` CopyFlow, Flat Open-Addressed `TrioYakFilter`, & RAII 64/32-Shard Spills (`string_graph.hpp`, `copy_flow.hpp`, `carina_ext_store.hpp`, `ovl_graph.hpp`, `polish.hpp`, `origin.hpp`):** Fixes double-counted `closed` fallback in `part_of_chromosome()` (lifting *S. pombe* 30x `all.fa` N50 `3.28 -> 4.73 Mb`, `+44.1%`), cuts warm-cache HG002 chr20 Trio runtime `1.17x` (`205.1 -> 175.3 s` ABBA mean, lifting 30-core CPU efficiency `68.3% -> 79.1%`), cuts *D. melanogaster* F1 runtime `657.9 -> 591.6 s` at `7.52 GiB` and exact `QV 55.332`, cuts *C. elegans* `333.6 -> 275.9 s`, cuts *A. thaliana* `355.8 -> 344.6 s` (`-11.1 s`), cuts *V. cholerae* ONT wall (`317.1 -> 306.9 s`, `-10.3 s`) and RAM (`5.335 -> 5.202 GiB`, `-136 MiB`), and cuts paired HG002 chr20 ONT (`818.16 -> 811.01 s`, `6.926 -> 6.975 GiB`).
+
+- **Every Requested Output, or Exit Code 2 (`main.cpp`, `carina_short_multik.hpp`):** Short-read runs, hybrid runs in which the short reads win, and runs with nothing to assemble write every FASTA (`.fa.gz` as gzip), `--gfa`, `--gfa-noseq`, `--gfa-hap1` and `--gfa-hap2` that was asked for. A file that cannot be written, and any exception, ends the core with an `[ERROR]` line and exit code 2, and its temporary files are removed.
+- **FUSE/NFS-Safe RAII Spill Cleanup & Fail-Closed Shard Reads (`ovl_graph.hpp`, `polish.hpp`):** Keeps named spill shards alive until release/close instead of unlinking open file descriptors and throws on any shard seek/read failure, eliminating silent shard loss on object-store FUSE mounts (verified identical 4/4 FASTA output between local SSD and GCSFUSE scratch on HG002 chr20 Trio; **v1.4.0 users running with `--tmp-dir` on object-store FUSE mounts should upgrade**, as `v1.4.0`'s unlinked spill descriptors could silently lose shards and emit wrong contigs without exiting non-zero). Run lengths learned from vote shards on disk (inputs of 32 GiB or more) now equal those learned in memory.
+
+### Full Paired Benchmarks (`v1.4.0` vs `v1.5.0`, Same-Container 30-vCPU: 17 Pairs `c3d-standard-60` 60-GiB Cap; chr20 ONT `c3d-standard-30` 60-GiB Cap; chr20 Trio `c3d-standard-30` 110 GiB)
+
+| Dataset | v1.5.0 N50 | v1.5.0 Ctgs | v1.5.0 QV (adj) | v1.4.0 -> v1.5.0 Wall (s) | v1.4.0 -> v1.5.0 RAM (GiB) |
+|---|---:|---:|---:|---:|---:|
+| *C. elegans* HiFi | 11.286 Mb | 46 | 60.78 | 333.55 -> 275.87 | 3.626 -> 3.829 |
+| *A. thaliana* HiFi | 22.174 Mb | 92 | 58.31 | 355.78 -> 344.64 | 4.410 -> 4.728 |
+| *D. melanogaster* F1 HiFi | 21.676 Mb | 399 | 55.33 | 657.89 -> 591.61 | 7.425 -> 7.524 |
+| *S. pombe* 20x HiFi | 4.727 Mb | 19 | 76.42 | 12.18 -> 14.00 | 1.014 -> 0.992 |
+| *S. pombe* 30x HiFi | 4.727 Mb | 21 | 79.04 | 22.64 -> 22.49 | 1.102 -> 1.146 |
+| *L. monocytogenes* ONT | 2.945 Mb | 1 | 100.0 (Inf) | 157.03 -> 153.23 | 2.516 -> 2.821 |
+| *E. coli* 25922 ONT | 5.132 Mb | 6 | 64.11 | 175.13 -> 172.37 | 2.457 -> 2.731 |
+| *S. cerevisiae* ONT | 0.801 Mb | 25 | 54.54 | 177.78 -> 177.50 | 1.523 -> 1.774 |
+| *V. cholerae* 675x ONT | 3.028 Mb | 9 | 35.81 | 317.13 -> 306.86 | 5.335 -> 5.202 |
+| *V. cholerae* 675x Hybrid | 3.028 Mb | 9 | 31.89 | 367.66 -> 372.30 | 5.565 -> 5.480 |
+| *C. difficile* HiFi | 4.220 Mb | 2 | 100.0 (Inf) | 25.69 -> 25.33 | 1.369 -> 1.631 |
+| *K. pneumoniae* HiFi | 5.402 Mb | 3 | 100.0 (Inf) | 36.47 -> 37.37 | 1.011 -> 1.155 |
+| *P. aeruginosa* HiFi | 6.711 Mb | 5 | 100.0 (Inf) | 23.14 -> 22.90 | 1.018 -> 1.300 |
+| Human HG00733 MHC | 4.980 Mb | 1 | 49.43 | 12.96 -> 12.88 | 0.668 -> 0.672 |
+| *V. cholerae* Illumina PE | 177.713 kb | 421 | 32.97 | 72.61 -> 73.41 | 2.296 -> 2.294 |
+| *P. aeruginosa* Illumina PE | 321.262 kb | 102 | 44.91 | 93.68 -> 93.87 | 1.819 -> 1.799 |
+| Human HG002 chr20 Trio (30t, warm ABBA mean) | 36.532 Mb | — | 67.22 | 205.13 -> 175.31 | 2.844 -> 4.271 |
+| Human HG002 chr20 Real Hi-C (100%) | 64.862 Mb | — | — | 163.85 -> 148.96 | 2.032 -> 2.244 |
+| Human HG002 chr20 ONT (1fc, warm pair) | 27.827 Mb | 198 | 25.26 | 818.16 -> 811.01 | 6.926 -> 6.975 |
+
 ## v1.4.0 (2026-12-29)
 
 ### Added

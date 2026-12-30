@@ -322,6 +322,9 @@ struct LengthsDisagree {
         const uint16_t* const rv = v.runs.data() + b;
         for (int k = 0; k < n; ) {
             if (now == top && k + kBlock <= n) {
+                if (std::memcmp(ru + k, rv + k, (size_t)kBlock * sizeof(uint16_t)) == 0) {
+                    k += kBlock; top = now = low = 0; from = to = a + k; continue;
+                }
                 int other = 0;
                 for (int q = k; q < k + kBlock; ++q) other += ru[q] != rv[q];
                 if (4 * other <= kBlock) { // all of them together lose nothing. And the last ones?
@@ -401,6 +404,16 @@ static inline void settle_ties(const carina::RLESeq& RU, const carina::RLESeq& R
             for (const int end = a + n; a < end; ++a, ++b) {
                 int at = a;
                 const int diagonal = a - b;
+                while (a + 8 <= end) {
+                    uint64_t wa, wb;
+                    std::memcpy(&wa, A + a, 8);
+                    std::memcpy(&wb, B + b, 8);
+                    if (wa != wb) {
+                        const int adv = (std::endian::native == std::endian::little) ? (std::countr_zero(wa ^ wb) >> 3) : (std::countl_zero(wa ^ wb) >> 3);
+                        a += adv; b += adv; break;
+                    }
+                    a += 8; b += 8;
+                }
                 while (a < end && A[a] == B[b]) { ++a; ++b; }
                 auto sure = [&](int to) { // from `at` on
                     if (to - at < kSure) return;
@@ -564,6 +577,16 @@ static inline void end_where_lengths_disagree(const carina::RLESeq& RU, const ca
         if ((c & 3u) == 2u) { a += n; continue; }
         for (const int end = a + n; a < end; ++a, ++b) {
             const int at = a, diagonal = a - b;
+            while (a + 8 <= end) {
+                uint64_t wa, wb;
+                std::memcpy(&wa, RU.bases.data() + a, 8);
+                std::memcpy(&wb, RV.bases.data() + b, 8);
+                if (wa != wb) {
+                    const int adv = (std::endian::native == std::endian::little) ? (std::countr_zero(wa ^ wb) >> 3) : (std::countl_zero(wa ^ wb) >> 3);
+                    a += adv; b += adv; break;
+                }
+                a += 8; b += 8;
+            }
             while (a < end && RU.bases[(size_t)a] == RV.bases[(size_t)b]) { ++a; ++b; }
             lengths.over(RU, RV, at, at - diagonal, a - at, kXdrop, apart);
             if (a == end) break;
@@ -663,7 +686,7 @@ static inline bool banded_nw_v10(
     if (bw > kMaxBand || diff_l > bw) return false;
 
     // O(d^2) 8-byte snake Myers wavefront fast path for d <= 16 (100.000% bit-exact CIGAR parity to edit_band::fill_dna!).
-    constexpr int kFastMaxD = 16;
+    constexpr int kFastMaxD = 48;
     if (diff_l <= kFastMaxD) {
         const int band_d = std::min(bw, std::max(la, lb));
         constexpr int kStride = 2 * kFastMaxD + 6;
@@ -690,8 +713,8 @@ static inline bool banded_nw_v10(
         int found_d = -1;
         for (int d = 0; d <= kFastMaxD; ++d) {
             int* v = wf_row(d);
-            v[-d - 2] = v[-d - 1] = v[d + 1] = v[d + 2] = -1;
             const int klo = std::max(-d, -band_d), khi = std::min(d, band_d + 1);
+            v[klo - 2] = v[klo - 1] = v[khi + 1] = v[khi + 2] = -1;
             for (int k = klo; k <= khi; ++k) {
                 if (k < -lb || k > la) { v[k] = -1; continue; }
                 int ii = 0;
@@ -1081,10 +1104,23 @@ static inline bool align_rle_pair_v10(
     n_match = n_sub = n_indel = 0;
     int cu = out.u_beg, cv = out.v_beg;
     auto differ = [&](int from, int to) { // of a stretch without gaps
+        if (from >= to) return 0;
         const char* const x = RU.bases.data() + cu;
         const char* const y = RV.bases.data() + cv;
-        int n = 0;
-        for (int k = from; k < to; ++k) n += x[k] != y[k];
+        int n = 0, k = from;
+        while (k + 8 <= to) {
+            uint64_t wa, wb;
+            std::memcpy(&wa, x + k, 8);
+            std::memcpy(&wb, y + k, 8);
+            if (wa != wb) {
+                const uint64_t df = wa ^ wb;
+                const uint64_t m1 = ((df | (df >> 1)) | ((df >> 2) | (df >> 3))) & 0x0101010101010101ULL;
+                const uint64_t m2 = (((df >> 4) | (df >> 5)) | ((df >> 6) | (df >> 7))) & 0x0101010101010101ULL;
+                n += std::popcount(m1 | m2);
+            }
+            k += 8;
+        }
+        for (; k < to; ++k) n += x[k] != y[k];
         return n;
     };
     for (uint32_t cop : out.cigar) {
@@ -2028,7 +2064,10 @@ static inline EcStats run_hap_ec(
         for (uint32_t r = 0; r < N; ++r) v_rle_thap[r] = (store.meta[r].rle_len & 0x3FFFFFFFu) | ((uint32_t)(store.meta[r].trio_hap & 3u) << 30);
         const uint64_t once = std::max<uint64_t>(1ULL, std::max<uint64_t>(store.total_rle_bases / learn_runs, std::min<uint64_t>((uint64_t)idx.med_occ, store.total_rle_bases / kLearnRuns))); // one of so many reads
         const uint32_t to_learn = round == 0 ? 3u : 2u; // whole-store single-barrier learning passes before batch correction
+        std::vector<uint32_t> learn_uids;
+        for (uint32_t u = 0; u < N; ++u) if (store.meta[u].h.h1 % once == 0ULL && store.meta[u].rle_len >= 250u) learn_uids.push_back(u);
         for (uint32_t pass = 0; pass < to_learn + n_batches; ++pass) {
+            if (pass == to_learn) std::vector<uint32_t>().swap(learn_uids);
             const Sites purpose = pass == 0u ? Sites::kLearnCounts : pass == 1u ? Sites::kLearnCompany : pass < to_learn ? Sites::kLearnChance : Sites::kUse;
             const bool learning = purpose != Sites::kUse;
             if (pass == 1u) {
@@ -2127,16 +2166,17 @@ static inline EcStats run_hap_ec(
                 std::vector<int32_t> edit_row;
                 std::vector<ReadAs> changes; // of the read, when it is written
 
+                const uint32_t n_learn_u = (uint32_t)learn_uids.size();
                 const uint32_t n_work_units = learning ? kLearnChunks : bsz;
                 #pragma omp for schedule(dynamic, 1)
                 for (uint32_t cb = 0; cb < n_work_units; ++cb) {
                 if (learning) { my_sites = {}; my_bases = {}; my_gaps = {}; my_breaks = {}; my_lengths = {}; }
-                const uint32_t bi_beg = learning ? (uint32_t)(((uint64_t)cb * (uint64_t)bsz) / kLearnChunks) : cb;
-                const uint32_t bi_end = learning ? (uint32_t)(((uint64_t)(cb + 1u) * (uint64_t)bsz) / kLearnChunks) : (cb + 1u);
-                for (uint32_t bi = bi_beg; bi < bi_end; ++bi) {
-                    const uint32_t u = b0 + bi;
-                    if (learning && store.meta[u].h.h1 % once != 0ULL) continue;
-                    if (store.meta[u].rle_len < 250u) {
+                const uint32_t wi_beg = learning ? (uint32_t)(((uint64_t)cb * (uint64_t)n_learn_u) / kLearnChunks) : cb;
+                const uint32_t wi_end = learning ? (uint32_t)(((uint64_t)(cb + 1u) * (uint64_t)n_learn_u) / kLearnChunks) : (cb + 1u);
+                for (uint32_t wi = wi_beg; wi < wi_end; ++wi) {
+                    const uint32_t bi = learning ? 0u : wi;
+                    const uint32_t u = learning ? learn_uids[wi] : (b0 + bi);
+                    if (!learning && store.meta[u].rle_len < 250u) {
                         copy(bi, u);
                         continue;
                     }

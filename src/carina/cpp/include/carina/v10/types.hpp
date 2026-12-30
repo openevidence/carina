@@ -309,6 +309,16 @@ struct GfaSeg {
     std::string seq;
     float depth = 1.0f;
     uint8_t copy_class = 1;
+    int8_t hap = -1; // -1 = omit hp:i:, else 0 (shared/unphased), 1 (hap1), 2 (hap2)
+};
+
+struct GfaAlign {
+    std::string seg;
+    uint64_t pos = 0;
+    char orient = '+';
+    uint32_t read_id = 0;
+    uint32_t r_beg = 0;
+    uint32_t r_end = 0;
 };
 
 struct GfaLink {

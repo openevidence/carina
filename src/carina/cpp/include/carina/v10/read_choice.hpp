@@ -23,30 +23,48 @@ constexpr size_t word_length = 31;
 
 template<class Visit>
 inline void words(std::string_view s, Visit visit) {
-    static constexpr auto lut = [] {
+    static const auto lut = [] {
         std::array<uint8_t, 256> t{};
-        for (unsigned i = 0; i < 256; ++i) t[i] = 4u;
-        t['A'] = t['a'] = 0u;
-        t['C'] = t['c'] = 1u;
-        t['G'] = t['g'] = 2u;
-        t['T'] = t['t'] = 3u;
+        for (unsigned i = 0; i < 256; ++i) t[i] = (i == 'N' || i == 'n') ? 4u : carina::base2code((char)i);
         return t;
     }();
     constexpr uint64_t kmask = (uint64_t{1} << (2 * word_length)) - 1;
+    constexpr unsigned top = 2 * (word_length - 1);
     uint64_t f = 0, r = 0;
-    size_t run = 0;
-    for (char ch : s) {
-        const uint8_t c = lut[(uint8_t)ch];
-        if (c >= 4u) {
-            if (ch == 'N' || ch == 'n') { run = 0; continue; }
-            const uint64_t bc = carina::base2code(ch);
-            f = ((f << 2) | bc) & kmask;
-            r = (r >> 2) | ((3 - bc) << (2 * (word_length - 1)));
-            if (++run >= word_length) visit(detail::mix64_pol(std::min(f, r)));
+    size_t run = 0, i = 0;
+    const size_t n = s.size();
+#if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__))
+    using V4 = uint64_t __attribute__((vector_size(32)));
+    for (; i + 4u <= n; ) {
+        const uint8_t c0 = lut[(uint8_t)s[i]], c1 = lut[(uint8_t)s[i + 1u]], c2 = lut[(uint8_t)s[i + 2u]], c3 = lut[(uint8_t)s[i + 3u]];
+        if (run >= word_length - 1u && ((c0 | c1 | c2 | c3) < 4u)) {
+            const uint64_t f0 = ((f << 2) | c0) & kmask, r0 = (r >> 2) | ((uint64_t)(3u - c0) << top);
+            const uint64_t f1 = ((f0 << 2) | c1) & kmask, r1 = (r0 >> 2) | ((uint64_t)(3u - c1) << top);
+            const uint64_t f2 = ((f1 << 2) | c2) & kmask, r2 = (r1 >> 2) | ((uint64_t)(3u - c2) << top);
+            const uint64_t f3 = ((f2 << 2) | c3) & kmask, r3 = (r2 >> 2) | ((uint64_t)(3u - c3) << top);
+            f = f3; r = r3; run += 4u; i += 4u;
+            V4 hv{f0 < r0 ? f0 : r0, f1 < r1 ? f1 : r1, f2 < r2 ? f2 : r2, f3 < r3 ? f3 : r3};
+            hv += UINT64_C(0x9E3779B97F4A7C15);
+            hv ^= hv >> 30;
+            hv *= UINT64_C(0xBF58476D1CE4E5B9);
+            hv ^= hv >> 27;
+            hv *= UINT64_C(0x94D049BB133111EB);
+            hv ^= hv >> 31;
+            visit(hv[0]); visit(hv[1]); visit(hv[2]); visit(hv[3]);
             continue;
         }
-        f = ((f << 2) | (uint64_t)c) & kmask;
-        r = (r >> 2) | ((uint64_t)(3u - c) << (2 * (word_length - 1)));
+        const uint8_t c = lut[(uint8_t)s[i++]];
+        if (c >= 4u) { run = 0; continue; }
+        f = ((f << 2) | c) & kmask;
+        r = (r >> 2) | ((uint64_t)(3u - c) << top);
+        if (++run >= word_length) visit(detail::mix64_pol(std::min(f, r)));
+    }
+#endif
+    for (; i < n; ++i) {
+        const uint8_t c = lut[(uint8_t)s[i]];
+        if (c >= 4u) { run = 0; continue; }
+        f = ((f << 2) | c) & kmask;
+        r = (r >> 2) | ((uint64_t)(3u - c) << top);
         if (++run >= word_length) visit(detail::mix64_pol(std::min(f, r)));
     }
 }
@@ -74,8 +92,15 @@ inline void changes(std::string_view a, std::string_view b, Visit visit) {
         const size_t sa = std::min(k, a.size() - (k - 1));
         size_t sb = std::min(k, b.size() - (k - 1));
         if (a.size() >= 2 * k) {
-            const auto match = b.substr(0, 3 * k).find(a.substr(k, k));
-            if (match != std::string_view::npos) sb = match;
+            const char* const ak = a.data() + k;
+            const size_t bsz = b.size();
+            if (bsz >= 2 * k && std::memcmp(b.data() + k, ak, k) == 0) sb = k;
+            else if (bsz >= 2 * k - 1 && std::memcmp(b.data() + k - 1, ak, k) == 0) sb = k - 1;
+            else if (bsz >= 2 * k + 1 && std::memcmp(b.data() + k + 1, ak, k) == 0) sb = k + 1;
+            else {
+                const auto match = b.substr(0, 3 * k).find(std::string_view(ak, k));
+                if (match != std::string_view::npos) sb = match;
+            }
         }
         visit(a.substr(0, sa + k - 1), -1);
         if (sb) visit(b.substr(0, sb + k - 1), 1);
@@ -173,7 +198,7 @@ struct Index {
     };
     std::array<Bin, shards> bins;
 
-    static constexpr size_t kBfWords = size_t{1} << 20; // 8 MiB min (L3-resident on small/medium genomes)
+    static constexpr size_t kBfWords = size_t{1} << 20; // 8 MiB min (2-bit register-blocked L3 filter, grows dynamically to 1 GiB)
     static constexpr size_t kMaxBfWords = size_t{1} << 27; // 1 GiB max (un-saturated on 3.1-Gb WGS tiles)
     std::vector<uint64_t> changed_bf;
     size_t bf_mask = 0;
@@ -195,7 +220,10 @@ struct Index {
         const uint64_t* const bf = changed_bf.empty() ? nullptr : changed_bf.data();
         const size_t bmask = bf_mask;
         auto push_hash = [&](uint64_t h) {
-            if (bf && ((bf[(h >> 24) & bmask] >> ((h >> 18) & 63u)) & 1ULL) == 0ULL) return;
+            if (bf) {
+                const uint64_t m2 = (1ULL << ((h >> 18) & 63u)) | (1ULL << ((h >> 12) & 63u));
+                if ((bf[(h >> 24) & bmask] & m2) != m2) return;
+            }
             const auto& v = bins[shard(h)];
             if (v.groups.empty()) return;
 #if defined(__GNUC__) || defined(__clang__)
@@ -322,11 +350,45 @@ struct DeltaPage {
             const int sign = header >= starts ? 1 : -1;
             const size_t length = (header % starts) + word_length;
             uint64_t f = 0, r = 0;
-            for (size_t k = 0; k < length; ++k) {
-                const uint64_t c = (packed[j + k/4] >> (2*(k%4))) & 3u;
-                f = ((f << 2) | c) & ((uint64_t{1} << (2 * word_length)) - 1);
-                r = (r >> 2) | ((3 - c) << (2 * (word_length - 1)));
-                if (k + 1 >= word_length) visit(id, detail::mix64_pol(std::min(f, r)), sign);
+            constexpr uint64_t kmask = (uint64_t{1} << (2 * word_length)) - 1;
+            constexpr unsigned top = 2 * (word_length - 1);
+            size_t k = 0;
+            for (; k < word_length - 1 && k < length; ++k) {
+                const uint64_t c = (packed[j + (k >> 2)] >> (2 * (k & 3u))) & 3u;
+                f = ((f << 2) | c) & kmask;
+                r = (r >> 2) | ((3ULL - c) << top);
+            }
+            for (; (k & 3u) != 0u && k < length; ++k) {
+                const uint64_t c = (packed[j + (k >> 2)] >> (2 * (k & 3u))) & 3u;
+                f = ((f << 2) | c) & kmask;
+                r = (r >> 2) | ((3ULL - c) << top);
+                visit(id, detail::mix64_pol(std::min(f, r)), sign);
+            }
+#if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__))
+            using V4 = uint64_t __attribute__((vector_size(32)));
+            for (; k + 4u <= length; k += 4u) {
+                const uint8_t pb = packed[j + (k >> 2)];
+                const uint64_t c0 = pb & 3u, c1 = (pb >> 2) & 3u, c2 = (pb >> 4) & 3u, c3 = (pb >> 6) & 3u;
+                const uint64_t f0 = ((f << 2) | c0) & kmask, r0 = (r >> 2) | ((3ULL - c0) << top);
+                const uint64_t f1 = ((f0 << 2) | c1) & kmask, r1 = (r0 >> 2) | ((3ULL - c1) << top);
+                const uint64_t f2 = ((f1 << 2) | c2) & kmask, r2 = (r1 >> 2) | ((3ULL - c2) << top);
+                const uint64_t f3 = ((f2 << 2) | c3) & kmask, r3 = (r2 >> 2) | ((3ULL - c3) << top);
+                f = f3; r = r3;
+                V4 hv{f0 < r0 ? f0 : r0, f1 < r1 ? f1 : r1, f2 < r2 ? f2 : r2, f3 < r3 ? f3 : r3};
+                hv += UINT64_C(0x9E3779B97F4A7C15);
+                hv ^= hv >> 30;
+                hv *= UINT64_C(0xBF58476D1CE4E5B9);
+                hv ^= hv >> 27;
+                hv *= UINT64_C(0x94D049BB133111EB);
+                hv ^= hv >> 31;
+                visit(id, hv[0], sign); visit(id, hv[1], sign); visit(id, hv[2], sign); visit(id, hv[3], sign);
+            }
+#endif
+            for (; k < length; ++k) {
+                const uint64_t c = (packed[j + (k >> 2)] >> (2 * (k & 3u))) & 3u;
+                f = ((f << 2) | c) & kmask;
+                r = (r >> 2) | ((3ULL - c) << top);
+                visit(id, detail::mix64_pol(std::min(f, r)), sign);
             }
             j += (length + 3) / 4;
         }
@@ -379,29 +441,54 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
             d.ends.shrink_to_fit();
         }
     }
+    raw.release_page_cache();
     corrected.release_page_cache();
+    carina::trim_heap();
+    const size_t max_raw_batch = std::min<size_t>(size_t{1} << 25, std::max<size_t>(size_t{1} << 20, (size_t)(raw.total_raw_bases / 32ULL)));
     for (size_t begin = 0, end = 0; begin < corr_pages.size(); begin = end) {
-        size_t used = 0;
-        std::array<size_t, Index::shards> needed{};
-        do {
-            auto& d = data[end];
-            const size_t size = d.events + (d.bytes + Index::bytes_per_entry-1)/Index::bytes_per_entry;
-            if (end != begin && used + size > word_budget) break;
-            used += size;
-            for (size_t s = 0; s < Index::shards; ++s) {
-                const size_t start = needed[s];
-                needed[s] += d.first[s];
-                d.first[s] = start;
-            }
-        } while (++end < corr_pages.size());
-        if (!used) continue;
         Index index;
-        for (size_t s = 0; s < Index::shards; ++s) index.bins[s].keys.resize(needed[s]);
-        #pragma omp parallel for num_threads(threads) schedule(dynamic)
-        for (size_t p = begin; p < end; ++p) data[p].replay([&](uint32_t, uint64_t h, int) {
-            const size_t s = Index::shard(h);
-            index.bins[s].keys[data[p].first[s]++] = h & Index::shard_mask;
-        });
+        size_t cur_keys = 0;
+        auto compact_bins = [&]() {
+            size_t tot_u = 0;
+            #pragma omp parallel for num_threads(threads) reduction(+:tot_u) schedule(dynamic, 1)
+            for (size_t s = 0; s < Index::shards; ++s) {
+                auto& kv = index.bins[s].keys;
+                std::sort(kv.begin(), kv.end());
+                kv.erase(std::unique(kv.begin(), kv.end()), kv.end());
+                tot_u += kv.size();
+            }
+            cur_keys = tot_u;
+        };
+        while (end < corr_pages.size()) {
+            size_t b_beg = end, batch_ev = 0;
+            std::array<size_t, Index::shards> base_sz{}, add_sz{};
+            for (size_t s = 0; s < Index::shards; ++s) base_sz[s] = index.bins[s].keys.size();
+            do {
+                auto& d = data[end];
+                if (end != b_beg && batch_ev + d.events > max_raw_batch) break;
+                batch_ev += d.events;
+                for (size_t s = 0; s < Index::shards; ++s) {
+                    const size_t st = base_sz[s] + add_sz[s];
+                    add_sz[s] += d.first[s];
+                    d.first[s] = st;
+                }
+                ++end;
+            } while (end < corr_pages.size() && batch_ev < max_raw_batch);
+            if (batch_ev > 0) {
+                for (size_t s = 0; s < Index::shards; ++s) index.bins[s].keys.resize(base_sz[s] + add_sz[s]);
+                #pragma omp parallel for num_threads(threads) schedule(dynamic)
+                for (size_t p = b_beg; p < end; ++p) data[p].replay([&](uint32_t, uint64_t h, int) {
+                    const size_t s = Index::shard(h);
+                    index.bins[s].keys[data[p].first[s]++] = h & Index::shard_mask;
+                });
+                cur_keys += batch_ev;
+                compact_bins();
+                if (cur_keys >= word_budget) break;
+            }
+        }
+        if (cur_keys == 0) continue;
+        for (size_t s = 0; s < Index::shards; ++s) index.bins[s].keys.shrink_to_fit();
+        carina::trim_heap();
         #pragma omp parallel for num_threads(threads) schedule(dynamic)
         for (size_t s = 0; s < Index::shards; ++s) index.bins[s].finish(raw.size());
         size_t n_unique = 0;
@@ -416,7 +503,7 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
             for (size_t g = 0; g + 1 < b.groups.size(); ++g) {
                 for (size_t i = b.groups[g].start; i < b.groups[g + 1].start; ++i) {
                     const uint64_t full_h = (uint64_t(s) << Index::width) | (uint64_t(g) << b.shift) | (b.keys[i] & b.mask);
-                    __atomic_fetch_or(&index.changed_bf[(full_h >> 24) & index.bf_mask], 1ULL << ((full_h >> 18) & 63u), __ATOMIC_RELAXED);
+                    __atomic_fetch_or(&index.changed_bf[(full_h >> 24) & index.bf_mask], (1ULL << ((full_h >> 18) & 63u)) | (1ULL << ((full_h >> 12) & 63u)), __ATOMIC_RELAXED);
                 }
             }
         }

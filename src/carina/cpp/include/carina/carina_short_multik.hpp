@@ -4920,6 +4920,34 @@ inline uint64_t calc_n50(const std::vector<std::string>& ctgs) {
 }
 
 inline bool write_fasta(const std::string& path, const std::vector<std::string>& ctgs) {
+    const bool is_gz = path.size() >= 3 && path[path.size() - 3] == '.' &&
+                       (path[path.size() - 2] == 'g' || path[path.size() - 2] == 'G') &&
+                       (path[path.size() - 1] == 'z' || path[path.size() - 1] == 'Z');
+    if (is_gz) {
+        gzFile gz = ::gzopen(path.c_str(), "wb");
+        if (!gz) { std::cerr << "[ERROR] Cannot write output FASTA: " << path << "\n"; return false; }
+        ::gzbuffer(gz, 1u << 20);
+        auto gz_put = [&](const char* p, size_t len) -> bool {
+            while (len > 0) {
+                const unsigned ch = (unsigned)std::min<size_t>(len, 1u << 28);
+                const int w = ::gzwrite(gz, p, ch);
+                if (w <= 0) return false;
+                p += w; len -= (size_t)w;
+            }
+            return true;
+        };
+        bool ok = true;
+        for (size_t i = 0; i < ctgs.size() && ok; ++i) {
+            const std::string hdr = ">ctg" + std::to_string(i + 1) + " LN=" + std::to_string(ctgs[i].size()) + "\n";
+            ok = gz_put(hdr.data(), hdr.size());
+            const auto& s = ctgs[i];
+            const char nl = '\n';
+            for (size_t p = 0; p < s.size() && ok; p += 80) {
+                ok = gz_put(s.data() + p, std::min<size_t>(80, s.size() - p)) && gz_put(&nl, 1);
+            }
+        }
+        return ::gzclose(gz) == Z_OK && ok;
+    }
     std::ofstream out(path);
     if (!out.is_open()) {
         std::cerr << "[ERROR] Cannot write output FASTA: " << path << "\n";
@@ -4937,26 +4965,44 @@ inline bool write_fasta(const std::string& path, const std::vector<std::string>&
     return out.good();
 }
 
-inline void write_gfa(const std::string& path, const std::vector<std::string>& ctgs) {
-    if (path.empty()) return;
+inline bool write_gfa(const std::string& path, const std::vector<std::string>& ctgs, double depth_est = 1.0, bool noseq = false) {
+    if (path.empty()) return true;
     std::ofstream out(path);
     out << "H\tVN:Z:1.0\n";
+    const double dp = std::max(1.0, depth_est);
+    const uint64_t rd_i = (uint64_t)std::llround(dp);
     for (size_t i = 0; i < ctgs.size(); ++i) {
-        out << "S\tctg" << (i + 1) << "\t" << ctgs[i] << "\tLN:i:" << ctgs[i].size() << "\n";
+        const uint64_t kc_i = (uint64_t)std::llround(dp * (double)ctgs[i].size());
+        out << "S\tctg" << (i + 1) << "\t" << (noseq ? std::string("*") : ctgs[i])
+            << "\tLN:i:" << ctgs[i].size()
+            << "\trd:i:" << rd_i
+            << "\tKC:i:" << kc_i
+            << "\tdp:f:" << std::fixed << std::setprecision(2) << dp
+            << "\tcc:i:1\thp:i:0\n";
     }
+    if (out.is_open() && out.flush().good()) return true;
+    std::cerr << "[ERROR] Cannot write output GFA: " << path << "\n";
+    return false;
+}
+inline bool written(std::ofstream& out, const std::string& path) {
+    if (out.is_open() && out.flush().good()) return true;
+    std::cerr << "[ERROR] Cannot write stats JSON: " << path << "\n";
+    return false;
 }
 
 } // namespace detail
 
 // ============================================================================
-// Public Entry Point
+// Public Entry Point. `depth`: receives the depth that the GFA states for every contig.
 // ============================================================================
 inline int assemble_short_multik(
     detail::ReadPool pool,
     const std::string& out_fa,
     const std::string& out_gfa,
     const std::string& out_stats,
-    int n_threads = 16)
+    int n_threads = 16,
+    const std::string& out_gfa_noseq = "",
+    double* depth = nullptr)
 {
 #if defined(__GLIBC__)
     mallopt(M_MMAP_THRESHOLD, 128 * 1024);
@@ -4971,12 +5017,13 @@ inline int assemble_short_multik(
 
     detail::SpectralProfile sp = detail::calibrate_spectrum(pool, n_threads);
     if (sp.is_null_noise || sp.k_ladder.empty()) {
-        { std::ofstream fo(out_fa); if (!fo.is_open()) { std::cerr << "[ERROR] Cannot write output FASTA: " << out_fa << "\n"; return 2; } }
-        if (!out_gfa.empty()) { std::ofstream gf(out_gfa); gf << "H\tVN:Z:1.0\n"; }
+        if (!detail::write_fasta(out_fa, {})) return 2;
+        if (!detail::write_gfa(out_gfa, {}, 1.0, false) || !detail::write_gfa(out_gfa_noseq, {}, 1.0, true)) return 2;
         if (!out_stats.empty()) {
             std::ofstream sf(out_stats);
             sf << "{\n  \"mode\": \"short_multik_expander\",\n  \"regimes_M\": 1,\n  \"status\": \"null_noise\",\n  \"n_contigs\": 0,\n  \"n_circular\": 0,\n  \"total_len\": 0,\n  \"n50\": 0,\n  \"wall_s\": "
                << std::fixed << std::setprecision(2) << elapsed() << "\n}\n";
+            if (!detail::written(sf, out_stats)) return 2;
         }
         return 0;
     }
@@ -5127,7 +5174,8 @@ inline int assemble_short_multik(
               << " (" << std::setprecision(2) << elapsed() << "s)\n";
 
     if (!detail::write_fasta(out_fa, res.contigs)) return 2;
-    detail::write_gfa(out_gfa, res.contigs);
+    if (!detail::write_gfa(out_gfa, res.contigs, sp.lambda_hap, false) || !detail::write_gfa(out_gfa_noseq, res.contigs, sp.lambda_hap, true)) return 2;
+    if (depth) *depth = std::max(1.0, sp.lambda_hap);
 
     if (!out_stats.empty()) {
         std::ofstream sf(out_stats);
@@ -5154,35 +5202,74 @@ inline int assemble_short_multik(
            << "  \"n50\": " << n50 << ",\n"
            << "  \"wall_s\": " << std::setprecision(2) << elapsed() << "\n"
            << "}\n";
+        if (!detail::written(sf, out_stats)) return 2;
     }
     return 0;
 }
 
 // From files: `fq2` holds the mates of `fq1`, or is empty.
+inline int assemble_short_multik_multi(
+    const std::vector<std::string>& r1_paths,
+    const std::vector<std::string>& r2_paths,
+    const std::string& out_fa,
+    const std::string& out_gfa,
+    const std::string& out_stats,
+    int n_threads = 16,
+    const std::string& out_gfa_noseq = "",
+    double* depth = nullptr)
+{
+    if (r1_paths.empty()) return 2;
+    if (!r2_paths.empty() && r2_paths.size() != r1_paths.size()) {
+        std::cerr << "[ERROR] Multi-lane short-read paired-end mismatch: " << r1_paths.size() << " R1 files vs " << r2_paths.size() << " R2 files.\n";
+        return 2;
+    }
+    detail::ReadPool pool;
+    pool.offsets.clear();
+    pool.offsets.push_back(0);
+    pool.is_paired = !r2_paths.empty();
+    pool.n_pairs = 0;
+    for (size_t li = 0; li < r1_paths.size(); ++li) {
+        detail::ReadPool lane;
+        const std::string f2 = r2_paths.empty() ? std::string() : r2_paths[li];
+        if (const int io_rc = detail::load_read_pool(r1_paths[li], f2, lane); io_rc != 0) return io_rc;
+        const uint64_t base_off = pool.bases.size();
+        pool.bases.insert(pool.bases.end(), lane.bases.begin(), lane.bases.end());
+        for (size_t i = 1; i < lane.offsets.size(); ++i) pool.offsets.push_back(base_off + lane.offsets[i]);
+        pool.n_pairs += lane.n_pairs;
+    }
+    return assemble_short_multik(std::move(pool), out_fa, out_gfa, out_stats, n_threads, out_gfa_noseq, depth);
+}
+
 inline int assemble_short_multik(
     const std::string& fq1,
     const std::string& fq2,
     const std::string& out_fa,
     const std::string& out_gfa,
     const std::string& out_stats,
-    int n_threads = 16)
+    int n_threads = 16,
+    const std::string& out_gfa_noseq = "",
+    double* depth = nullptr)
 {
-    detail::ReadPool pool;
-    if (const int io_rc = detail::load_read_pool(fq1, fq2, pool); io_rc != 0) return io_rc;
-    return assemble_short_multik(std::move(pool), out_fa, out_gfa, out_stats, n_threads);
+    std::vector<std::string> r1{fq1}, r2;
+    if (!fq2.empty()) r2.push_back(fq2);
+    return assemble_short_multik_multi(r1, r2, out_fa, out_gfa, out_stats, n_threads, out_gfa_noseq, depth);
 }
 
-// The reads of several files that are shorter than `long_from`; in the last file and in `fq2` they are mates. In place of
-// a longer read its mate has an empty one.
+// The reads of several files that are shorter than `long_from`; those of the last files are the mates of those in `mates_of_last`, file
+// by file. In place of a longer read its mate has an empty one.
 inline int assemble_short_part(
     const std::vector<std::string>& files,
-    const std::string& fq2,
+    const std::vector<std::string>& mates_of_last,
     size_t long_from,
     const std::string& out_fa,
     const std::string& out_gfa,
     const std::string& out_stats,
-    int n_threads = 16)
+    int n_threads = 16,
+    const std::string& out_gfa_noseq = "",
+    double* depth = nullptr)
 {
+    if (mates_of_last.size() > files.size()) return 2;
+    const size_t unpaired = files.size() - mates_of_last.size();
     detail::ReadPool pool;
     auto load = [&](const std::string& path, detail::ReadPool& into, bool keep_place) {
         const bool ok = carina_ext::visit_reads(path, [&](std::string&& s, std::string&&) {
@@ -5195,20 +5282,24 @@ inline int assemble_short_part(
         return ok;
     };
     pool.offsets.push_back(0);
-    pool.is_paired = !fq2.empty();
+    pool.is_paired = !mates_of_last.empty();
     auto append = [&](const detail::ReadPool& from, size_t i) {
         pool.bases.insert(pool.bases.end(), from.read_ptr(i), from.read_ptr(i) + from.read_len(i));
         pool.offsets.push_back(pool.bases.size());
     };
-    if (pool.is_paired) {
+    for (size_t lane = 0; lane < mates_of_last.size(); ++lane) {
         detail::ReadPool mates[2];
         for (auto& m : mates) m.offsets.push_back(0);
-        if (!load(files.back(), mates[0], true) || !load(fq2, mates[1], true)) return 2;
-        pool.n_pairs = std::min(mates[0].n_reads(), mates[1].n_reads());
-        for (size_t i = 0; i < pool.n_pairs; ++i) for (const auto& m : mates) append(m, i);
+        if (!load(files[unpaired + lane], mates[0], true) || !load(mates_of_last[lane], mates[1], true)) return 2;
+        if (mates[0].n_reads() != mates[1].n_reads()) {
+            std::cerr << "[ERROR] Paired-end input mismatch: " << mates[0].n_reads() << " reads in " << files[unpaired + lane] << ", " << mates[1].n_reads() << " in " << mates_of_last[lane] << "\n";
+            return 2;
+        }
+        pool.n_pairs += mates[0].n_reads();
+        for (size_t i = 0; i < mates[0].n_reads(); ++i) for (const auto& m : mates) append(m, i);
     }
-    for (size_t f = 0; f + (pool.is_paired ? 1 : 0) < files.size(); ++f) if (!load(files[f], pool, false)) return 2;
-    return assemble_short_multik(std::move(pool), out_fa, out_gfa, out_stats, n_threads);
+    for (size_t f = 0; f < unpaired; ++f) if (!load(files[f], pool, false)) return 2;
+    return assemble_short_multik(std::move(pool), out_fa, out_gfa, out_stats, n_threads, out_gfa_noseq, depth);
 }
 
 } // namespace carina_short

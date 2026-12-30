@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import gzip
 import json
 import os
 import platform
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -36,6 +38,10 @@ class AssemblyResult:
     primary_fasta_path: Path | None = None
     trio_mode: str = "proband_only"
     unphased_joins_path: Path | None = None
+    gfa_noseq_path: Path | None = None
+    gfa_hap1_path: Path | None = None
+    gfa_hap2_path: Path | None = None
+    checkpoint_dir: Path | None = None
 
 
 def _pkg_dir() -> Path:
@@ -74,7 +80,7 @@ def _normalize_input_paths(
                 raise ValueError(f"Empty {label} file path in comma-separated list: {s}")
             parts.append(t)
     for rp in parts:
-        if not Path(rp).is_file():
+        if not (Path(rp).exists() and not Path(rp).is_dir()):
             raise FileNotFoundError(f"{label} file not found: {rp}")
     return parts
 
@@ -130,12 +136,24 @@ def find_or_build_core(force_rebuild: bool = False) -> Path:
     return target
 
 
+def _default_threads() -> int:
+    try:
+        aff = os.sched_getaffinity(0)  # type: ignore[attr-defined]
+        if aff:
+            return max(1, len(aff))
+    except (AttributeError, OSError):
+        pass
+    return max(1, os.cpu_count() or 4)
+
+
 def _fasta_stats(fasta_path: Path) -> tuple[int, int, int]:
     lens: list[int] = []
     cur = 0
     if not fasta_path.is_file() or fasta_path.stat().st_size == 0:
         return 0, 0, 0
-    with fasta_path.open("r", encoding="utf-8") as fh:
+    is_gz = str(fasta_path).lower().endswith(".gz")
+    opener = (lambda p: gzip.open(p, "rt", encoding="utf-8")) if is_gz else (lambda p: p.open("r", encoding="utf-8"))
+    with opener(fasta_path) as fh:
         for line in fh:
             if line.startswith(">"):
                 if cur > 0:
@@ -163,7 +181,7 @@ class CarinaAssembler:
     """Zero-tuning, haplotype-resolved de novo genome assembler."""
 
     def __init__(self, threads: int | None = None) -> None:
-        self.threads = int(threads or min(16, os.cpu_count() or 4))
+        self.threads = max(1, int(threads)) if threads is not None else _default_threads()
         self.core_bin = find_or_build_core()
 
     def assemble(
@@ -171,7 +189,7 @@ class CarinaAssembler:
         reads: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
         out_fasta: str | os.PathLike[str],
         *,
-        reads2: str | os.PathLike[str] | None = None,
+        reads2: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
         maternal: str | os.PathLike[str] | None = None,
         paternal: str | os.PathLike[str] | None = None,
         out_primary: str | os.PathLike[str] | None = None,
@@ -183,10 +201,15 @@ class CarinaAssembler:
         hic1: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
         hic2: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
         tmp_dir: str | os.PathLike[str] | None = None,
+        checkpoint_dir: str | os.PathLike[str] | None = None,
         external_mem: bool = False,
         out_gfa: str | os.PathLike[str] | None = None,
+        out_gfa_noseq: str | os.PathLike[str] | None = None,
+        out_gfa_hap1: str | os.PathLike[str] | None = None,
+        out_gfa_hap2: str | os.PathLike[str] | None = None,
         out_stats: str | os.PathLike[str] | None = None,
         out_unphased_joins: str | os.PathLike[str] | None = None,
+        quiet: bool = False,
     ) -> AssemblyResult:
         """Assemble raw FASTQ/FASTA/uBAM reads into phased contigs."""
         raw_items = [reads] if isinstance(reads, (str, os.PathLike)) else list(reads)
@@ -194,17 +217,16 @@ class CarinaAssembler:
         if not read_parts:
             raise FileNotFoundError("No input read files provided")
         for rp in read_parts:
-            if not Path(rp).is_file():
+            if not (Path(rp).exists() and not Path(rp).is_dir()):
                 raise FileNotFoundError(f"Input read file not found: {rp}")
         r1 = ",".join(read_parts)
-        r2 = Path(reads2) if reads2 is not None else None
-        if r2 is not None and not r2.is_file():
-            raise FileNotFoundError(f"Second paired-end read file not found: {r2}")
+        r2_parts = _normalize_input_paths(reads2, "Second paired-end read")
+        r2_str = ",".join(r2_parts) if r2_parts else None
         mat_p = Path(maternal) if maternal is not None else None
-        if mat_p is not None and not mat_p.is_file():
+        if mat_p is not None and not (mat_p.exists() and not mat_p.is_dir()):
             raise FileNotFoundError(f"Maternal read file not found: {mat_p}")
         pat_p = Path(paternal) if paternal is not None else None
-        if pat_p is not None and not pat_p.is_file():
+        if pat_p is not None and not (pat_p.exists() and not pat_p.is_dir()):
             raise FileNotFoundError(f"Paternal read file not found: {pat_p}")
         if (hap1_yak is None) != (hap2_yak is None):
             raise ValueError("Both hap1_yak and hap2_yak must be provided together for Trio .yak mode")
@@ -232,6 +254,18 @@ class CarinaAssembler:
         gfa_p = Path(out_gfa) if out_gfa is not None else None
         if gfa_p is not None:
             gfa_p.parent.mkdir(parents=True, exist_ok=True)
+        gfa_ns_p = Path(out_gfa_noseq) if out_gfa_noseq is not None else None
+        if gfa_ns_p is not None:
+            gfa_ns_p.parent.mkdir(parents=True, exist_ok=True)
+        gfa_h1_p = Path(out_gfa_hap1) if out_gfa_hap1 is not None else None
+        if gfa_h1_p is not None:
+            gfa_h1_p.parent.mkdir(parents=True, exist_ok=True)
+        gfa_h2_p = Path(out_gfa_hap2) if out_gfa_hap2 is not None else None
+        if gfa_h2_p is not None:
+            gfa_h2_p.parent.mkdir(parents=True, exist_ok=True)
+        ckpt_p = Path(checkpoint_dir) if checkpoint_dir is not None else None
+        if ckpt_p is not None:
+            ckpt_p.mkdir(parents=True, exist_ok=True)
         joins_p = Path(out_unphased_joins) if out_unphased_joins is not None else None
         if joins_p is not None:
             joins_p.parent.mkdir(parents=True, exist_ok=True)
@@ -257,8 +291,8 @@ class CarinaAssembler:
             "--threads",
             str(self.threads),
         ]
-        if r2 is not None:
-            cmd += ["--reads2", str(r2)]
+        if r2_str is not None:
+            cmd += ["--reads2", r2_str]
         if mat_p is not None:
             cmd += ["--maternal", str(mat_p)]
         if pat_p is not None:
@@ -281,24 +315,54 @@ class CarinaAssembler:
             cmd += ["--tmp-dir", str(tmp_dir)]
         if external_mem:
             cmd += ["--external-mem"]
+        if ckpt_p is not None:
+            cmd += ["--checkpoint-dir", str(ckpt_p)]
         if gfa_p is not None:
             cmd += ["--gfa", str(gfa_p)]
+        if gfa_ns_p is not None:
+            cmd += ["--gfa-noseq", str(gfa_ns_p)]
+        if gfa_h1_p is not None:
+            cmd += ["--gfa-hap1", str(gfa_h1_p)]
+        if gfa_h2_p is not None:
+            cmd += ["--gfa-hap2", str(gfa_h2_p)]
         if joins_p is not None:
             cmd += ["--unphased-joins", str(joins_p)]
 
+        # What the shell names for <(...) is a descriptor of this process: the core has to inherit it.
+        named = [re.fullmatch(r"/(?:dev|proc/self)/fd/(\d+)", part) for arg in cmd[1:] for part in arg.split(",")]
+        inherited = sorted({int(m.group(1)) for m in named if m})
+
         t0 = time.perf_counter()
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        stderr_lines: list[str] = []
+        with subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            pass_fds=inherited,
+        ) as proc:
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                stderr_lines.append(line)
+                if not quiet:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+            proc.wait()
+            returncode = proc.returncode
         elapsed = time.perf_counter() - t0
-        if proc.returncode != 0:
+        stderr_text = "".join(stderr_lines)
+        if returncode != 0:
             if cleanup_stats and st_p.exists():
                 st_p.unlink()
             raise RuntimeError(
-                f"carina_core exited with code {proc.returncode}:\n{proc.stderr[-1000:]}"
+                f"carina_core exited with code {returncode}:\n{stderr_text[-1000:]}"
             )
 
-        for line in proc.stderr.splitlines():
-            if line.startswith("[WARNING] "):
-                warnings.warn(line.removeprefix("[WARNING] "), RuntimeWarning, stacklevel=2)
+        for line in stderr_lines:
+            sline = line.rstrip("\r\n")
+            if sline.startswith("[WARNING] "):
+                warnings.warn(sline.removeprefix("[WARNING] "), RuntimeWarning, stacklevel=2)
 
         stats: dict[str, Any] = {}
         if st_p.is_file() and st_p.stat().st_size > 0:
@@ -306,7 +370,12 @@ class CarinaAssembler:
         if cleanup_stats and st_p.exists():
             st_p.unlink()
 
-        n_ctgs, tot_bp, n50 = _fasta_stats(out_fa)
+        if "n_contigs" in stats and ("total_bp" in stats or "total_len" in stats) and "n50" in stats:
+            n_ctgs = int(stats["n_contigs"])
+            tot_bp = int(stats.get("total_len", stats.get("total_bp", 0)))
+            n50 = int(stats["n50"])
+        else:
+            n_ctgs, tot_bp, n50 = _fasta_stats(out_fa)
         return AssemblyResult(
             fasta_path=out_fa,
             gfa_path=gfa_p,
@@ -323,6 +392,10 @@ class CarinaAssembler:
             hap2_fasta_path=h2_p,
             primary_fasta_path=pri_p,
             unphased_joins_path=joins_p,
+            gfa_noseq_path=gfa_ns_p,
+            gfa_hap1_path=gfa_h1_p,
+            gfa_hap2_path=gfa_h2_p,
+            checkpoint_dir=ckpt_p,
             trio_mode=("full_trio" if stats.get("trio_mode") is True else ("proband_only" if stats.get("trio_mode") is False else str(stats.get("trio_mode", "full_trio" if hap1_yak is not None else "proband_only")))),
         )
 
@@ -331,7 +404,7 @@ def assemble(
     reads: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
     out_fasta: str | os.PathLike[str],
     *,
-    reads2: str | os.PathLike[str] | None = None,
+    reads2: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
     maternal: str | os.PathLike[str] | None = None,
     paternal: str | os.PathLike[str] | None = None,
     out_primary: str | os.PathLike[str] | None = None,
@@ -343,10 +416,15 @@ def assemble(
     hic1: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
     hic2: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
     tmp_dir: str | os.PathLike[str] | None = None,
+    checkpoint_dir: str | os.PathLike[str] | None = None,
     external_mem: bool = False,
     out_gfa: str | os.PathLike[str] | None = None,
+    out_gfa_noseq: str | os.PathLike[str] | None = None,
+    out_gfa_hap1: str | os.PathLike[str] | None = None,
+    out_gfa_hap2: str | os.PathLike[str] | None = None,
     out_stats: str | os.PathLike[str] | None = None,
     out_unphased_joins: str | os.PathLike[str] | None = None,
+    quiet: bool = False,
     threads: int | None = None,
 ) -> AssemblyResult:
     """One-call convenience wrapper for CARINA zero-tuning de novo & trio assembly."""
@@ -365,8 +443,13 @@ def assemble(
         hic1=hic1,
         hic2=hic2,
         tmp_dir=tmp_dir,
+        checkpoint_dir=checkpoint_dir,
         external_mem=external_mem,
         out_gfa=out_gfa,
+        out_gfa_noseq=out_gfa_noseq,
+        out_gfa_hap1=out_gfa_hap1,
+        out_gfa_hap2=out_gfa_hap2,
         out_stats=out_stats,
         out_unphased_joins=out_unphased_joins,
+        quiet=quiet,
     )

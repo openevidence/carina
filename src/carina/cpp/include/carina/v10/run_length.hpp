@@ -172,6 +172,85 @@ public:
         contig_.estimate();
     }
 
+    // Exact shard-windowed variant of learn() (100% bit-exact parity; visits 2 shards at a time for >=4 GiB WGS).
+    template <class ShardOf, class LoadWindow, class Each>
+    void learn_sharded(uint64_t n_blocks, size_t n_shards, const ShardOf& shard_of, const LoadWindow& load_window, const Each& each, [[maybe_unused]] int n_threads) {
+        using Counts = RunLengthTable::Counts;
+        const size_t size = reads_.n.size();
+        std::vector<uint64_t> open((size_t)(n_blocks * (kBlock / 64ULL)), 0ULL);
+        auto all = [](uint64_t) { return true; };
+        auto is_open = [&](uint64_t i) { return ((open[(size_t)(i >> 6)] >> (i & 63ULL)) & 1ULL) != 0ULL; };
+        Counts agreed = reads_.n, now(size, 0);
+        for (size_t sb = 0; sb < n_shards; sb += 2) {
+            const size_t sb_hi = std::min(n_shards, sb + 2);
+            load_window(sb, sb_hi);
+            #pragma omp parallel num_threads(n_threads)
+            {
+                Counts a(size, 0), b(size, 0);
+                #pragma omp for schedule(dynamic, 4) nowait
+                for (uint64_t k = 0; k < n_blocks; ++k) {
+                    const size_t sh = shard_of((size_t)k);
+                    if (sh < sb || sh >= sb_hi) continue;
+                    each(k, all, [&](uint64_t i, uint8_t base, const std::vector<RunObservation>& o, int) {
+                        if (o.size() == 1) { count(a, base, o[0].len, o); return; }
+                        open[(size_t)(i >> 6)] |= 1ULL << (i & 63ULL);
+                        count(b, base, median(o), o);
+                    });
+                }
+                #pragma omp critical
+                for (size_t i = 0; i < size; ++i) { agreed[i] += a[i]; now[i] += b[i]; }
+            }
+        }
+        for (int64_t cost = INT64_MAX; ; ) {
+            for (size_t i = 0; i < size; ++i) reads_.n[i] = agreed[i] + now[i];
+            reads_.estimate();
+            Counts next(size, 0);
+            int64_t c = reads_.total(agreed);
+            for (size_t sb = 0; sb < n_shards; sb += 2) {
+                const size_t sb_hi = std::min(n_shards, sb + 2);
+                load_window(sb, sb_hi);
+                #pragma omp parallel num_threads(n_threads) reduction(+:c)
+                {
+                    Counts b(size, 0);
+                    #pragma omp for schedule(dynamic, 4) nowait
+                    for (uint64_t k = 0; k < n_blocks; ++k) {
+                        const size_t sh = shard_of((size_t)k);
+                        if (sh < sb || sh >= sb_hi) continue;
+                        each(k, is_open, [&](uint64_t, uint8_t base, const std::vector<RunObservation>& o, int) {
+                            int64_t x = 0;
+                            count(b, base, call(base, o, 0, &x), o);
+                            c += x;
+                        });
+                    }
+                    #pragma omp critical
+                    for (size_t i = 0; i < size; ++i) next[i] += b[i];
+                }
+            }
+            if (c >= cost) break;
+            cost = c;
+            now.swap(next);
+        }
+        for (size_t sb = 0; sb < n_shards; sb += 2) {
+            const size_t sb_hi = std::min(n_shards, sb + 2);
+            load_window(sb, sb_hi);
+            #pragma omp parallel num_threads(n_threads)
+            {
+                Counts b(contig_.n.size(), 0);
+                #pragma omp for schedule(dynamic, 4) nowait
+                for (uint64_t k = 0; k < n_blocks; ++k) {
+                    const size_t sh = shard_of((size_t)k);
+                    if (sh < sb || sh >= sb_hi) continue;
+                    each(k, all, [&](uint64_t, uint8_t base, const std::vector<RunObservation>& o, int is) {
+                        b[RunLengthTable::at(base, o.size() == 1 ? o[0].len : call(base, o, 0), is)] += RunLengthTable::kRead;
+                    });
+                }
+                #pragma omp critical
+                for (size_t i = 0; i < b.size(); ++i) contig_.n[i] += b[i];
+            }
+        }
+        contig_.estimate();
+    }
+
 private:
     RunLengthTable reads_, contig_;
 

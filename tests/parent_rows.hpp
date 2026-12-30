@@ -16,6 +16,17 @@ inline void freeze(Rows& rows, carina_ext::TrioYakFilter& trio) {
 }
 
 inline Rows unpack(const carina_ext::TrioYakFilter& trio) {
+    if (!trio.flat_table_.empty()) {
+        Rows out(carina_ext::TrioYakFilter::FAST_BKTS);
+        for (const uint64_t e : trio.flat_table_) {
+            if (e == 0ULL) continue;
+            const uint64_t x = e >> 2;
+            const uint64_t hap_bit = (e & 3ULL) - 1ULL;
+            out[(size_t)(x & carina_ext::TrioYakFilter::FAST_MASK)].push_back(((x >> carina_ext::TrioYakFilter::FAST_BITS) << 1) | hap_bit);
+        }
+        for (auto& v : out) std::sort(v.begin(), v.end());
+        return out;
+    }
     Rows out;
     for (const auto& b : trio.fbuckets) out.push_back(b.entries());
     return out;

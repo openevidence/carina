@@ -20,19 +20,24 @@ def main(argv: list[str] | None = None) -> int:
 
     p_asm = sub.add_parser("assemble", help="Run zero-tuning de novo or trio/duo genome assembly.")
     p_asm.add_argument("-1", "--reads", required=True, help="Input FASTQ/FASTA/uBAM (.gz supported; comma-separated multi-file lists accepted for HiFi, ONT, or mixed hybrids).")
-    p_asm.add_argument("-2", "--reads2", default=None, help="Optional paired-end R2 FASTQ/FASTA.")
+    p_asm.add_argument("-2", "--reads2", default=None, help="Optional paired-end R2 FASTQ/FASTA(.gz); comma-separated multi-lane lists accepted.")
     p_asm.add_argument("--maternal", default=None, help="Optional maternal reads (FASTQ/FASTA/uBAM) for full-trio or experimental single-parent duo phasing.")
     p_asm.add_argument("--paternal", default=None, help="Optional paternal reads (FASTQ/FASTA/uBAM) for full-trio or experimental single-parent duo phasing.")
     p_asm.add_argument("--hap1-yak", default=None, help="Optional parental hap1 .yak k-mer database (external-memory Trio WGS mode).")
     p_asm.add_argument("--hap2-yak", default=None, help="Optional parental hap2 .yak k-mer database (external-memory Trio WGS mode).")
-    p_asm.add_argument("--ul", action="append", default=None, help="Optional ONT ultra-long reads (FASTQ/FASTA/.gz; repeatable or comma-separated).")
-    p_asm.add_argument("--h1", action="append", default=None, help="Optional paired-end Hi-C R1 reads (FASTQ/FASTA/.gz; repeatable or comma-separated; requires --h2).")
-    p_asm.add_argument("--h2", action="append", default=None, help="Optional paired-end Hi-C R2 reads (FASTQ/FASTA/.gz; repeatable or comma-separated; requires --h1).")
+    p_asm.add_argument("--ul", action="append", default=None, help="Optional ONT ultra-long reads (FASTQ/FASTA/BAM/uBAM/.gz; repeatable or comma-separated).")
+    p_asm.add_argument("--h1", action="append", default=None, help="Optional paired-end Hi-C R1 reads (FASTQ/FASTA/BAM/uBAM/.gz; repeatable or comma-separated; requires --h2).")
+    p_asm.add_argument("--h2", action="append", default=None, help="Optional paired-end Hi-C R2 reads (FASTQ/FASTA/BAM/uBAM/.gz; repeatable or comma-separated; requires --h1).")
     p_asm.add_argument("-o", "--out", required=True, help="Output phased contigs FASTA path.")
     p_asm.add_argument("--primary", default=None, help="Optional output primary assembly FASTA (external-memory mode).")
     p_asm.add_argument("--out-hap1", "--hap1", dest="out_hap1", default=None, help="Optional output Hap1 (paternal/H1) FASTA path.")
     p_asm.add_argument("--out-hap2", "--hap2", dest="out_hap2", default=None, help="Optional output Hap2 (maternal/H2) FASTA path.")
-    p_asm.add_argument("--gfa", default=None, help="Optional output GFA v1.0 assembly graph path.")
+    p_asm.add_argument("--gfa", default=None, help="Optional output post-polish, post-Hi-C GFA v1.0 assembly graph path.")
+    p_asm.add_argument("--gfa-noseq", default=None, help="Optional lightweight GFA v1.0 path with '*' sequences and exact LN:i:/rd:i:/KC:i: tags (Bandage-friendly).")
+    p_asm.add_argument("--gfa-hap1", default=None, help="Optional output Hap1 GFA v1.0 path.")
+    p_asm.add_argument("--gfa-hap2", default=None, help="Optional output Hap2 GFA v1.0 path.")
+    p_asm.add_argument("--checkpoint-dir", default=None, help="Optional persistent directory for Stage B (EC) and Stage C (OVL) checkpoint/resume.")
+    p_asm.add_argument("--quiet", action="store_true", help="Suppress live carina_core stderr progress streaming.")
     p_asm.add_argument("--unphased-joins", default=None, help="Optional output BED of the places that rest on a guess (external-memory mode). join_N: the haplotypes are joined and only the phase is open. loop_N: a repeat longer than the reads that one chromosome seems to pass twice. In primary contigs also change_N: from one haplotype to another, and repeat_N: a repeat passed once more where the contigs end.")
     p_asm.add_argument("--stats", default=None, help="Optional output JSON telemetry path.")
     p_asm.add_argument("--tmp-dir", default=None, help="Optional scratch directory for external-memory shards.")
@@ -71,8 +76,13 @@ def main(argv: list[str] | None = None) -> int:
                 hic1=args.h1,
                 hic2=args.h2,
                 tmp_dir=args.tmp_dir,
+                checkpoint_dir=args.checkpoint_dir,
                 external_mem=args.external_mem,
                 out_gfa=args.gfa,
+                out_gfa_noseq=args.gfa_noseq,
+                out_gfa_hap1=args.gfa_hap1,
+                out_gfa_hap2=args.gfa_hap2,
+                quiet=args.quiet,
                 out_stats=args.stats,
                 out_unphased_joins=args.unphased_joins,
                 threads=args.threads,
@@ -86,6 +96,9 @@ def main(argv: list[str] | None = None) -> int:
             "hap1_fasta": str(res.hap1_fasta_path) if res.hap1_fasta_path else None,
             "hap2_fasta": str(res.hap2_fasta_path) if res.hap2_fasta_path else None,
             "gfa": str(res.gfa_path) if res.gfa_path else None,
+            "gfa_noseq": str(res.gfa_noseq_path) if res.gfa_noseq_path else None,
+            "gfa_hap1": str(res.gfa_hap1_path) if res.gfa_hap1_path else None,
+            "gfa_hap2": str(res.gfa_hap2_path) if res.gfa_hap2_path else None,
             "unphased_joins": str(res.unphased_joins_path) if res.unphased_joins_path else None,
             "trio_mode": res.trio_mode,
             "n_contigs": res.n_contigs,

@@ -535,7 +535,7 @@ void stored_qualities() {
     for (uint32_t r = 0; r < seqs.size(); ++r) for (bool rc : {false, true}) {
         carina::RLESeq seq;
         if (rc) store.decode_rle_rc(r, seq); else store.decode_rle(r, seq);
-        seq.quality = store.quality(r, rc, seq.quality_buf);
+        seq.quality = store.quality(r, rc);
         const size_t n = classes[r].size();
         same &= seq.runs.size() == n;
         for (size_t t = 0; t < n; ++t) same &= seq.quality[t] == classes[r][rc ? n - 1 - t : t];
@@ -589,8 +589,8 @@ void errors_by_context() {
         bool differs = false;
         const std::string x = s.substr(at, 2) + read(s, at + 2, 8, differs) + s.substr(at + 10, 2);
         if (!differs || x.size() > 22) continue;
-        Shown d{0, (uint32_t)at, 12, (uint8_t)x.size(), {}};
-        std::copy(x.begin(), x.end(), d.seq.begin());
+        Shown d{}; d.cid = 0; d.at = (uint32_t)at; d.n = 12; d.m = (uint8_t)x.size();
+        d.clear_seq(); for (size_t i = 0; i < x.size() && i < Shown::kLongest; ++i) d.set_base(i, x[i]);
         shown[rng() % shown.size()].push_back(d);
     }
     uint32_t around = 0;
@@ -800,6 +800,25 @@ int main() {
     pieces();
     stored_qualities();
     errors_by_context();
+    // P0-1 + P0-2 regression: d.m == Difference::kLongest (48) under 2-strand EM (update_mol_llr + freeze_error_tables)!
+    {
+        using Shown = carina::v10::detail::Difference;
+        std::vector<carina::v10::ContigRecord> cs(1);
+        cs[0].seq = std::string(120, 'A') + std::string(40, 'C') + std::string(120, 'G');
+        carina::v10::detail::VersionLaw::Elsewhere ek;
+        ek.every = 1.0;
+        ek.differences.resize(1);
+        for (uint32_t m = 0; m < 8u; ++m) {
+            Shown d{}; d.cid = 0; d.at = 120; d.n = 40; d.m = (uint8_t)Shown::kLongest;
+            d.mol_hash = 0x12345ULL + m; d.mol_id = m;
+            for (size_t i = 0; i < Shown::kLongest; ++i) d.set_base(i, (i & 1u) ? 'C' : 'T');
+            ek.differences[0].push_back(d);
+        }
+        std::vector<carina::v10::detail::VersionLaw::Place> pls;
+        std::vector<uint8_t> ties(8u, 1u);
+        carina::v10::detail::VersionLaw svl;
+        svl.judge(pls, {std::move(ek)}, cs, 2, 8u, ties.data());
+    }
     shown_versions();
     versions_of_copies();
     noisy_reads_are_told_apart_only_where_they_differ();

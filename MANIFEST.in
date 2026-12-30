@@ -1,3 +1,4 @@
 recursive-include src/carina/cpp *.hpp *.cpp
 recursive-include tests *.py *.cpp *.hpp
 recursive-include tests/data *
+include benchmarks/reproduce.py

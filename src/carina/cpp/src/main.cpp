@@ -9,12 +9,16 @@
 #include "carina/v10/string_graph.hpp"
 #include "carina/v10/polish.hpp"
 #include "carina/v10/gfa_io.hpp"
+#include "carina/v10/checkpoint.hpp"
+#include <unordered_set>
 #include "carina/v10/ul_hic_hooks.hpp"
 #include "carina/v10/unphased_joins.hpp"
 #include "carina/v10/read_choice.hpp"
 
 #include <chrono>
 #include <cstdlib>
+#include <exception>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -116,11 +120,71 @@ struct HeldWords {
     }
 };
 
-// The contigs of the short-read engine as two haplotype sets, if these are wanted.
-static bool write_short_haplotypes(const std::vector<carina::v10::ContigRecord>& contigs, const std::string& out_hap1, const std::string& out_hap2) {
-    if (out_hap1.empty() && out_hap2.empty()) return true;
+// Files and directories to be gone when the program ends, however it ends.
+struct Scratch {
+    static inline std::vector<std::string> paths;
+    static void remove() noexcept {
+        std::error_code ec;
+        for (const auto& p : paths) std::filesystem::remove_all(p, ec);
+        paths.clear();
+    }
+    ~Scratch() { remove(); }
+};
+
+// A pipe can be read once, but inputs are looked into before they are read: puts what comes out of it into a file in `directory`, or
+// where temporary files are kept, and has `path` name that. False if this fails.
+static bool is_pipe(const std::string& path) {
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode));
+}
+static bool spool_pipe(std::string& path, const std::string& directory) {
+    if (!is_pipe(path)) return true;
+    std::error_code ec;
+    std::filesystem::path base = directory;
+    if (!directory.empty()) std::filesystem::create_directories(base, ec);
+    else if (base = std::filesystem::temp_directory_path(ec); ec || base.empty()) base = "/tmp";
+    std::string file = (base / "carina_fifo.XXXXXX").string();
+    const int ofd = ::mkstemp(file.data());
+    if (ofd < 0) return false;
+    Scratch::paths.push_back(file);
+    const int ifd = ::open(path.c_str(), O_RDONLY);
+    if (ifd < 0) { ::close(ofd); return false; }
+    std::vector<char> buf(1u << 20);
+    bool ok = true;
+    while (ok) {
+        const ssize_t nr = ::read(ifd, buf.data(), buf.size());
+        if (nr < 0 && errno == EINTR) continue;
+        ok = nr >= 0;
+        if (nr <= 0) break;
+        for (size_t off = 0; ok && off < (size_t)nr; ) {
+            const ssize_t nw = ::write(ofd, buf.data() + off, (size_t)nr - off);
+            if (nw > 0) off += (size_t)nw;
+            else ok = nw < 0 && errno == EINTR;
+        }
+    }
+    ::close(ifd);
+    if (::close(ofd) != 0 || !ok) return false;
+    path = file;
+    return true;
+}
+
+// The contigs of the short-read engine, all read so many times, as two haplotype sets: FASTA and GFA, as far as these are wanted.
+static bool write_short_haplotypes(const std::vector<carina::v10::ContigRecord>& contigs, double depth, const std::array<std::string, 2>& fasta, const std::array<std::string, 2>& gfa) {
+    if (fasta[0].empty() && fasta[1].empty() && gfa[0].empty() && gfa[1].empty()) return true;
     const auto sets = split_alleles(contigs);
-    return (out_hap1.empty() || carina::v10::write_fasta_records(out_hap1, sets[0])) && (out_hap2.empty() || carina::v10::write_fasta_records(out_hap2, sets[1]));
+    for (size_t h = 0; h < 2; ++h) {
+        std::vector<carina::v10::GfaSeg> segments;
+        std::vector<carina::v10::GfaLink> links;
+        for (const auto& c : sets[h]) {
+            segments.push_back({c.name, c.seq, (float)depth, 1, (int8_t)(h + 1)});
+            if (c.is_circular) links.push_back({c.name, '+', c.name, '+', 0});
+        }
+        const bool sequences = fasta[h].empty() || carina::v10::write_fasta_records(fasta[h], sets[h]);
+        if (sequences && (gfa[h].empty() || carina::v10::write_gfa1(gfa[h], segments, links))) continue;
+        std::cerr << "[ERROR] Failed writing " << (sequences ? gfa[h] : fasta[h]) << "\n";
+        return false;
+    }
+    return true;
 }
 
 static bool read_contigs(const std::string& path, std::vector<carina::v10::ContigRecord>& contigs) {
@@ -130,24 +194,29 @@ static bool read_contigs(const std::string& path, std::vector<carina::v10::Conti
     });
 }
 
-int main(int argc, char** argv) {
-    std::vector<std::string> fq1_list;
+static int run(int argc, char** argv) {
+    const Scratch scratch; // outlives all that writes to it
+    std::vector<std::string> fq1_list, fq2_list;
     std::vector<std::string> ul_list, h1_list, h2_list;
-    std::string fq2, out_fa, out_gfa, out_stats;
+    std::string out_fa, out_gfa, out_gfa_noseq, out_gfa_hap1, out_gfa_hap2, out_stats;
 #if defined(__GLIBC__)
     mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024);
 #endif
     std::string maternal_fq, paternal_fq, out_hap1, out_hap2, out_primary, out_joins;
-    std::string hap1_yak, hap2_yak, tmp_dir;
+    std::string hap1_yak, hap2_yak, tmp_dir, ckpt_dir;
     bool force_ext_mem = false;
-    int n_threads = 16;
+    int n_threads = std::max(1, omp_get_max_threads());
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "--reads" || a == "-1") && i + 1 < argc) fq1_list.push_back(argv[++i]);
-        else if ((a == "--reads2" || a == "-2") && i + 1 < argc) fq2 = argv[++i];
+        else if ((a == "--reads2" || a == "-2") && i + 1 < argc) fq2_list.push_back(argv[++i]);
         else if ((a == "--out" || a == "-o") && i + 1 < argc) out_fa = argv[++i];
         else if (a == "--gfa" && i + 1 < argc) out_gfa = argv[++i];
+        else if (a == "--gfa-noseq" && i + 1 < argc) out_gfa_noseq = argv[++i];
+        else if (a == "--gfa-hap1" && i + 1 < argc) out_gfa_hap1 = argv[++i];
+        else if (a == "--gfa-hap2" && i + 1 < argc) out_gfa_hap2 = argv[++i];
+        else if (a == "--checkpoint-dir" && i + 1 < argc) ckpt_dir = argv[++i];
         else if (a == "--stats" && i + 1 < argc) out_stats = argv[++i];
         else if (a == "--maternal" && i + 1 < argc) maternal_fq = argv[++i];
         else if (a == "--paternal" && i + 1 < argc) paternal_fq = argv[++i];
@@ -169,6 +238,7 @@ int main(int argc, char** argv) {
         }
     }
     auto read_paths = split_read_paths(fq1_list);
+    auto read2_paths = split_read_paths(fq2_list);
     if (read_paths.empty() || out_fa.empty()) {
         std::cerr << "Usage: carina_core --reads <fq1[.gz|.bam]> [--reads2 <fq2[.gz]>] "
                      "[--maternal <mat.fq.gz|.bam>] [--paternal <pat.fq.gz|.bam>] "
@@ -198,12 +268,22 @@ int main(int argc, char** argv) {
         return 2;
     }
     const bool has_ul_hic = !ul_paths.empty() || !h1_paths.empty();
+    {
+        std::vector<std::string*> kept{&maternal_fq, &paternal_fq, &hap1_yak, &hap2_yak}, all; // what a checkpoint would depend on
+        for (auto* paths : {&read_paths, &read2_paths}) for (auto& p : *paths) kept.push_back(&p);
+        if (!ckpt_dir.empty() && std::any_of(kept.begin(), kept.end(), [](const std::string* p) { return is_pipe(*p); })) {
+            std::cerr << "[CARINA-CKPT] Input from a pipe cannot be recognized in another run: nothing is saved to, or resumed from, " << ckpt_dir << "\n";
+            ckpt_dir.clear();
+        }
+        all = kept;
+        for (auto* paths : {&ul_paths, &h1_paths, &h2_paths}) for (auto& p : *paths) all.push_back(&p);
+        for (std::string* p : all) if (!spool_pipe(*p, tmp_dir)) {
+            std::cerr << "[ERROR] Failed spooling stream input: " << *p << "\n";
+            return 2;
+        }
+    }
     auto validate_ul_hic_headers = [&]() -> bool {
         auto check_one = [&](const std::string& rp, const char* label) -> bool {
-            if (is_bam_file(rp)) {
-                std::cerr << "[ERROR] " << label << " expects FASTQ/FASTA(.gz), not BAM: " << rp << "\n";
-                return false;
-            }
             PeekFileResult pr = peek_seq_file(rp, 1u);
             if (!pr.ok || pr.n_seen == 0u) {
                 std::cerr << "[ERROR] Cannot open, parse, or empty " << label << " input: " << rp << "\n";
@@ -216,7 +296,6 @@ int main(int argc, char** argv) {
         for (const auto& p : h2_paths) if (!check_one(p, "--h2")) return false;
         return true;
     };
-    const std::string fq1 = read_paths[0];
 
     omp_set_num_threads(n_threads);
     auto t0 = std::chrono::steady_clock::now();
@@ -238,9 +317,20 @@ int main(int argc, char** argv) {
 
     auto write_nothing = [&]() { // every file that was asked for, without a contig
         bool ok = true;
-        for (const auto* file : {&out_fa, &out_primary, &out_hap1, &out_hap2, &out_joins}) if (!file->empty()) ok &= std::ofstream(*file).good();
-        if (!out_gfa.empty()) ok &= carina::v10::write_gfa1(out_gfa, {}, {});
-        if (!out_stats.empty()) ok &= (std::ofstream(out_stats) << "{\n  \"mode\": \"empty\",\n  \"regimes_M\": 0,\n  \"n_contigs\": 0,\n  \"n_circular\": 0,\n  \"elapsed_s\": 0.0\n}\n").good();
+        auto each = [&ok](std::initializer_list<const std::string*> files, const auto& write) {
+            for (const auto* file : files) if (!file->empty() && !write(*file)) {
+                std::cerr << "[ERROR] Failed writing " << *file << "\n";
+                ok = false;
+            }
+        };
+        each({&out_fa, &out_primary, &out_hap1, &out_hap2}, [](const std::string& f) { return carina::v10::write_fasta_records(f, {}); });
+        each({&out_gfa, &out_gfa_noseq, &out_gfa_hap1, &out_gfa_hap2}, [](const std::string& f) { return carina::v10::write_gfa1(f, {}, {}); });
+        each({&out_joins}, [](const std::string& f) { return std::ofstream(f).good(); });
+        each({&out_stats}, [](const std::string& f) {
+            std::ofstream out(f);
+            out << "{\n  \"mode\": \"empty\",\n  \"regimes_M\": 0,\n  \"n_contigs\": 0,\n  \"n_circular\": 0,\n  \"elapsed_s\": 0.0\n}\n";
+            return out.flush().good();
+        });
         return ok;
     };
 
@@ -260,16 +350,18 @@ int main(int argc, char** argv) {
         all_short_geom = all_short_geom && !pr.has_long;
         input_is_bam = input_is_bam || is_bam_file(rp);
     }
-    if (!fq2.empty()) {
-        PeekFileResult pr2 = peek_seq_file(fq2, GEOM_SPAN_BP);
-        if (!pr2.ok) {
-            std::cerr << "[ERROR] Cannot open or corrupt/truncated paired-end input: " << fq2 << "\n";
-            return 2;
+    if (!read2_paths.empty()) {
+        size_t second_mates = 0;
+        for (const auto& rp : read2_paths) {
+            PeekFileResult pr2 = peek_seq_file(rp, GEOM_SPAN_BP);
+            if (!pr2.ok) {
+                std::cerr << "[ERROR] Cannot open or corrupt/truncated paired-end input: " << rp << "\n";
+                return 2;
+            }
+            second_mates += pr2.n_seen;
+            all_short_geom = all_short_geom && !pr2.has_long;
         }
-        if (pr2.has_long) {
-            all_short_geom = false;
-        }
-        if ((peek_count == 0) != (pr2.n_seen == 0)) {
+        if ((peek_count == 0) != (second_mates == 0)) {
             std::cerr << "[ERROR] Paired-end input mismatch: one of --reads / --reads2 is empty "
                          "while the other is non-empty.\n";
             return 2;
@@ -322,15 +414,16 @@ int main(int argc, char** argv) {
             std::cerr << "[ERROR] --ul, --h1, and --h2 require long-read proband input; not supported in short-read-only mode.\n";
             return 2;
         }
-        if (read_paths.size() > 1) {
-            std::cerr << "[ERROR] Short-read engine expects a single --reads file (with optional --reads2).\n";
+        if (!read2_paths.empty() && read2_paths.size() != read_paths.size()) {
+            std::cerr << "[ERROR] Short-read paired-end lane mismatch: " << read_paths.size() << " R1 files vs " << read2_paths.size() << " R2 files.\n";
             return 2;
         }
         if (wants_long_read_output()) return 2;
-        int rc = carina_short::assemble_short_multik(fq1, fq2, out_fa, out_gfa, out_stats, n_threads);
-        if (rc == 0 && (!out_hap1.empty() || !out_hap2.empty())) {
+        double depth = 1.0;
+        int rc = carina_short::assemble_short_multik_multi(read_paths, read2_paths, out_fa, out_gfa, out_stats, n_threads, out_gfa_noseq, &depth);
+        if (rc == 0 && (!out_hap1.empty() || !out_hap2.empty() || !out_gfa_hap1.empty() || !out_gfa_hap2.empty())) {
             std::vector<carina::v10::ContigRecord> contigs;
-            if (!read_contigs(out_fa, contigs) || !write_short_haplotypes(contigs, out_hap1, out_hap2)) return 2;
+            if (!read_contigs(out_fa, contigs) || !write_short_haplotypes(contigs, depth, {out_hap1, out_hap2}, {out_gfa_hap1, out_gfa_hap2})) return 2;
         }
         return rc;
     }
@@ -346,8 +439,14 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     // Branch 2: Long Reads of Any Kind, With or Without Short Ones, on Disk
     // -------------------------------------------------------------------------
-    const std::vector<std::string> first_mates = read_paths; // the last one, if there is a file of second mates
-    if (!fq2.empty()) read_paths.push_back(fq2);
+    // The files of second mates belong to the last ones of the others, lane by lane.
+    if (read2_paths.size() > read_paths.size()) {
+        std::cerr << "[ERROR] Paired-end lane mismatch: " << read2_paths.size() << " --reads2 files, but only " << read_paths.size() << " --reads files.\n";
+        return 2;
+    }
+    const std::vector<std::string> first_mates = read_paths;
+    const size_t unpaired = first_mates.size() - read2_paths.size();
+    read_paths.insert(read_paths.end(), read2_paths.begin(), read2_paths.end());
     {
         bool created_tmp = false;
         bool tmp_already_created = false;
@@ -377,25 +476,68 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
-        auto cleanup_tmp = [&]() {
-            if (created_tmp) {
-                std::error_code ec;
-                std::filesystem::remove_all(tmp_dir, ec);
-            }
-        };
+        if (created_tmp) Scratch::paths.push_back(tmp_dir);
+        auto cleanup_tmp = [] { Scratch::remove(); };
 
-        carina_ext::PackedReadStore raw_store, short_store;
-        std::vector<size_t> in_file;
-        bool loaded = carina_ext::load_reads(read_paths, tmp_dir, raw_store, short_store, n_threads, &in_file);
-        if (loaded && !fq2.empty() && in_file.back() != in_file[in_file.size() - 2]) {
-            std::cerr << "[ERROR] Paired-end input mismatch: " << in_file[in_file.size() - 2] << " reads in " << read_paths[read_paths.size() - 2] << ", " << in_file.back() << " in " << fq2 << "\n";
-            loaded = false;
+        const bool use_ckpt = !ckpt_dir.empty();
+        if (use_ckpt) {
+            std::error_code ck_ec;
+            std::filesystem::create_directories(ckpt_dir, ck_ec);
+            if (ck_ec) {
+                std::cerr << "[ERROR] Cannot create checkpoint directory: " << ckpt_dir << "\n";
+                cleanup_tmp();
+                return 2;
+            }
         }
-        if (!loaded) {
-            raw_store.close_mapping();
-            short_store.close_mapping();
-            cleanup_tmp();
-            return 2;
+        const std::string store_dir = use_ckpt ? ckpt_dir : tmp_dir;
+        uint64_t read_fp = use_ckpt ? carina::v10::CkptIO::fingerprint_files(read_paths) : 0ULL;
+        if (read_fp != 0ULL) read_fp = carina::v10::CkptIO::fnv1a_mix(read_fp, &unpaired, sizeof(unpaired)); // which of them are mates
+        uint64_t trio_fp = 1ULL;
+        if (use_ckpt) {
+            std::vector<std::string> tf_files;
+            if (!hap1_yak.empty()) { tf_files.push_back(hap1_yak); tf_files.push_back(hap2_yak); }
+            if (!maternal_fq.empty()) tf_files.push_back(maternal_fq);
+            if (!paternal_fq.empty()) tf_files.push_back(paternal_fq);
+            trio_fp = tf_files.empty() ? 1ULL : carina::v10::CkptIO::fingerprint_files(tf_files);
+            const std::array<bool, 3> given{!hap1_yak.empty(), !maternal_fq.empty(), !paternal_fq.empty()}; // whose they are
+            if (trio_fp > 1ULL) trio_fp = carina::v10::CkptIO::fnv1a_mix(trio_fp, given.data(), sizeof(given));
+        }
+        // Reads are corrected and compared with what the parents tell of them: both stages depend on both.
+        const uint64_t ckpt_fp = (use_ckpt && read_fp != 0ULL && trio_fp != 0ULL)
+            ? carina::v10::CkptIO::fnv1a_mix(read_fp, &trio_fp, sizeof(trio_fp))
+            : 0ULL;
+
+        carina_ext::PackedReadStore raw_store, short_store, ec_store;
+        carina::v10::HpcSpectrum ext_spec;
+        carina::v10::EcStats ec_st;
+        std::array<uint64_t, 2> long_reads{0, 0}, short_reads{0, 0};
+        bool resumed_ec = false;
+        if (use_ckpt && ckpt_fp != 0ULL) {
+            resumed_ec = carina::v10::CkptIO::load_ec(ckpt_dir, ckpt_fp, long_reads, short_reads, ext_spec, ec_st, raw_store, ec_store, short_store);
+            if (resumed_ec) {
+                std::cerr << "[CARINA-CKPT] Resumed Stage B (EC) from " << ckpt_dir
+                          << " (" << raw_store.size() << " long reads, eps_hpc=" << std::fixed << std::setprecision(4) << ec_st.emp_eps_hpc << ")\n";
+            }
+        }
+        if (!resumed_ec) {
+            std::vector<size_t> in_file;
+            bool loaded = carina_ext::load_reads(read_paths, store_dir, raw_store, short_store, n_threads, &in_file);
+            for (size_t lane = 0; loaded && lane < read2_paths.size(); ++lane) {
+                const size_t ours = in_file[unpaired + lane], theirs = in_file[first_mates.size() + lane];
+                if (ours == theirs) continue;
+                std::cerr << "[ERROR] Paired-end input mismatch: " << ours << " reads in " << first_mates[unpaired + lane] << ", " << theirs << " in " << read2_paths[lane] << "\n";
+                loaded = false;
+            }
+            if (!loaded) {
+                raw_store.close_mapping();
+                short_store.close_mapping();
+                cleanup_tmp();
+                return 2;
+            }
+            if (use_ckpt) {
+                raw_store.set_remove_on_destroy(false);
+                short_store.set_remove_on_destroy(false);
+            }
         }
         // A few long reads among many short ones do not make a genome: one of 605 bases is enough to be here. Where the contigs of the
         // long reads do not hold most of the short ones, these are assembled as well, by themselves, and whichever contigs hold more of
@@ -405,13 +547,15 @@ int main(int argc, char** argv) {
             const HeldWords by_long(contigs, [](const auto& c) -> const std::string& { return c.seq; }, n_threads);
             const HeldWords::Count held = by_long.of(short_store, n_threads);
             if (2 * held.held >= held.all) return {};
-            const std::string fa = tmp_dir + "/short.fa", gfa = out_gfa.empty() ? "" : tmp_dir + "/short.gfa", stats = out_stats.empty() ? "" : tmp_dir + "/short.json";
-            struct Scratch {
-                std::array<std::string, 3> files;
-                ~Scratch() { std::error_code ec; for (const auto& f : files) if (!f.empty()) std::filesystem::remove(f, ec); }
-            } const scratch{{fa, gfa, stats}};
+            const std::string fa = tmp_dir + (carina::v10::has_gz_suffix(out_fa) ? "/short.fa.gz" : "/short.fa"), gfa = out_gfa.empty() ? "" : tmp_dir + "/short.gfa",
+                              gfa_noseq = out_gfa_noseq.empty() ? "" : tmp_dir + "/short.noseq.gfa", stats = out_stats.empty() ? "" : tmp_dir + "/short.json";
+            struct Remove {
+                std::array<std::string, 4> files;
+                ~Remove() { std::error_code ec; for (const auto& f : files) if (!f.empty()) std::filesystem::remove(f, ec); }
+            } const at_end{{fa, gfa, gfa_noseq, stats}};
             std::vector<carina::v10::ContigRecord> others;
-            if (carina_short::assemble_short_part(first_mates, fq2, carina_ext::kLongRead, fa, gfa, stats, n_threads) != 0 || !read_contigs(fa, others)) return 2;
+            double depth = 1.0;
+            if (carina_short::assemble_short_part(first_mates, read2_paths, carina_ext::kLongRead, fa, gfa, stats, n_threads, gfa_noseq, &depth) != 0 || !read_contigs(fa, others)) return 2;
             const HeldWords by_short(others, [](const auto& c) -> const std::string& { return c.seq; }, n_threads);
             if (by_short.of(short_store, n_threads).held + by_short.of(raw_store, n_threads).held <= held.held + by_long.of(raw_store, n_threads).held) return {};
             const char* const needs_long = has_raw_parents || !hap1_yak.empty() ? "parental data" : has_ul_hic ? "--ul, --h1 and --h2" : !out_primary.empty() ? "--primary" : !out_joins.empty() ? "--unphased-joins" : nullptr;
@@ -422,7 +566,7 @@ int main(int argc, char** argv) {
                 return {};
             }
             std::cerr << "[CARINA-EXT] The long reads are too few to assemble what the short reads show: these are assembled by themselves.\n";
-            for (const auto& [from, to] : {std::pair(fa, out_fa), std::pair(gfa, out_gfa), std::pair(stats, out_stats)}) {
+            for (const auto& [from, to] : {std::pair(fa, out_fa), std::pair(gfa, out_gfa), std::pair(gfa_noseq, out_gfa_noseq), std::pair(stats, out_stats)}) {
                 if (to.empty()) continue;
                 std::ifstream in(from, std::ios::binary);
                 std::ofstream out(to, std::ios::binary);
@@ -430,7 +574,7 @@ int main(int argc, char** argv) {
                 out.flush();
                 if (!in || !out) { std::cerr << "[ERROR] Failed writing " << to << "\n"; return 2; }
             }
-            return write_short_haplotypes(others, out_hap1, out_hap2) ? 0 : 2;
+            return write_short_haplotypes(others, depth, {out_hap1, out_hap2}, {out_gfa_hap1, out_gfa_hap2}) ? 0 : 2;
         };
         // Nothing to assemble: no read has as many runs of equal bases as an overlap needs.
         if (std::none_of(raw_store.meta.begin(), raw_store.meta.end(), [](const auto& r) { return r.rle_len >= 250; })) {
@@ -441,8 +585,11 @@ int main(int argc, char** argv) {
             cleanup_tmp();
             return written ? 0 : 2;
         }
-        const std::array<uint64_t, 2> long_reads{raw_store.size(), raw_store.total_raw_bases}, short_reads{short_store.size(), short_store.total_raw_bases};
-        const carina::v10::HpcSpectrum ext_spec = carina::v10::estimate_hpc_spectrum_from_store(raw_store, n_threads);
+        if (!resumed_ec) {
+            long_reads = {raw_store.size(), raw_store.total_raw_bases};
+            short_reads = {short_store.size(), short_store.total_raw_bases};
+            ext_spec = carina::v10::estimate_hpc_spectrum_from_store(raw_store, n_threads);
+        }
         std::cerr << "[CARINA-EXT] Loaded " << raw_store.size() << " long and " << short_store.size() << " short reads ("
                   << std::fixed << std::setprecision(2) << (raw_store.total_raw_bases / 1e9)
                   << " Gb raw, " << (raw_store.total_rle_bases / 1e9) << " Gb RLE) in "
@@ -501,36 +648,57 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Canonical Poisson thinning for ultra-deep (>224x) libraries, then clone raw 2-bit backing file for EC working store.
-        if (!carina::v10::maybe_poisson_thin_raw_store(raw_store, tmp_dir + "/raw_reads.2bit", tmp_dir + "/raw_thinned.2bit", (double)ext_spec.modal_cov, &ext_spec.read_med_cov, (double)ext_spec.solid_q75_cov)) {
-            raw_store.close_mapping();
-            cleanup_tmp();
-            return 2;
-        }
-        carina_ext::PackedReadStore ec_store;
-        if (!raw_store.clone_to(tmp_dir + "/ec_init.2bit", ec_store, true)) {
-            raw_store.close_mapping();
-            cleanup_tmp();
-            return 2;
-        }
-        raw_store.release_page_cache();
+        if (!resumed_ec) {
+            // Canonical Poisson thinning for ultra-deep (>224x) libraries, then clone raw 2-bit backing file for EC working store.
+            if (!carina::v10::maybe_poisson_thin_raw_store(raw_store, store_dir + "/raw_reads.2bit", store_dir + "/raw_thinned.2bit", (double)ext_spec.modal_cov, &ext_spec.read_med_cov, (double)ext_spec.solid_q75_cov)) {
+                raw_store.close_mapping();
+                cleanup_tmp();
+                return 2;
+            }
+            if (use_ckpt) raw_store.set_remove_on_destroy(false);
+            if (!raw_store.clone_to(tmp_dir + "/ec_init.2bit", ec_store, true)) {
+                raw_store.close_mapping();
+                cleanup_tmp();
+                return 2;
+            }
+            raw_store.release_page_cache();
 
-        // Stage B: CARINA v1.0 3-Round SNP/PSV-Preserving Haplotype-Aware Error Correction
-        // Initialized strictly from the quality-independent empirical HPC k-mer spectrum.
-        auto ec_st = carina::v10::run_hap_ec(ec_store, ext_spec.emp_eps_hpc, tmp_dir, n_threads);
-        if (!ec_st.ok) {
-            ec_store.close_mapping();
-            raw_store.close_mapping();
-            cleanup_tmp();
-            return 2;
-        }
+            // Stage B: CARINA v1.0 3-Round SNP/PSV-Preserving Haplotype-Aware Error Correction
+            ec_st = carina::v10::run_hap_ec(ec_store, ext_spec.emp_eps_hpc, tmp_dir, n_threads);
+            if (!ec_st.ok) {
+                ec_store.close_mapping();
+                raw_store.close_mapping();
+                cleanup_tmp();
+                return 2;
+            }
 
-        if (!carina::v10::select_reads(raw_store, ec_store, tmp_dir + "/validated.2bit", n_threads, ec_st.first)) {
-            std::cerr << "[ERROR] Failed writing validated read store (" << tmp_dir << "/validated.2bit)\n";
-            ec_store.close_mapping();
-            raw_store.close_mapping();
-            cleanup_tmp();
-            return 2;
+            if (!carina::v10::select_reads(raw_store, ec_store, store_dir + "/validated.2bit", n_threads, ec_st.first)) {
+                std::cerr << "[ERROR] Failed writing validated read store (" << store_dir << "/validated.2bit)\n";
+                ec_store.close_mapping();
+                raw_store.close_mapping();
+                cleanup_tmp();
+                return 2;
+            }
+            if (use_ckpt) {
+                const std::string val_p = store_dir + "/validated.2bit";
+                if (ec_store.backing_path() != val_p) {
+                    carina_ext::PackedReadStore persisted_ec;
+                    if (!ec_store.clone_to(val_p, persisted_ec, false)) {
+                        ec_store.close_mapping();
+                        raw_store.close_mapping();
+                        cleanup_tmp();
+                        return 2;
+                    }
+                    ec_store = std::move(persisted_ec);
+                }
+                ec_store.set_remove_on_destroy(false);
+                // With one parent only, the reads of the child stand in for the other: of thinned ones other markers would be learned.
+                const bool same_markers = !has_raw_parents || (!maternal_fq.empty() && !paternal_fq.empty()) || raw_store.size() == long_reads[0];
+                if (ckpt_fp != 0ULL && !same_markers) std::cerr << "[CARINA-CKPT] Not saved: with one parent, a run on thinned reads cannot be resumed.\n";
+                if (ckpt_fp != 0ULL && same_markers && carina::v10::CkptIO::save_ec(ckpt_dir, ckpt_fp, long_reads, short_reads, ext_spec, ec_st, raw_store, ec_store, short_store)) {
+                    std::cerr << "[CARINA-CKPT] Saved Stage B (EC) checkpoint to " << ckpt_dir << "\n";
+                }
+            }
         }
 
         // What the parents tell of the reads once most errors are gone (k-mers over long homopolymers left out)
@@ -547,13 +715,29 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Stage C: CARINA v1.0 Overlap Discovery + Unified Phased String Graph (with pre-unzip UL/Hi-C hook)
-        auto ovl_res = carina::v10::discover_overlaps(ec_store, tmp_dir, n_threads, ec_st.emp_eps_hpc, ec_st.sites, ec_st.lengths, ec_st.first);
-        if (!ovl_res.ok) {
-            ec_store.close_mapping();
-            raw_store.close_mapping();
-            cleanup_tmp();
-            return 2;
+        // Stage C: CARINA v1.0 Overlap Discovery (resumable via --checkpoint-dir) + Unified Phased String Graph
+        carina::v10::OvlGraph ovl_res;
+        bool resumed_ovl = false;
+        if (use_ckpt && resumed_ec && ckpt_fp != 0ULL) {
+            resumed_ovl = carina::v10::CkptIO::load_ovl(ckpt_dir, ckpt_fp, ec_store.size(), ovl_res);
+            if (resumed_ovl) {
+                std::cerr << "[CARINA-CKPT] Resumed Stage C (OVL) from " << ckpt_dir
+                          << " (" << ovl_res.dovetails.size() << " dovetails)\n";
+            }
+        }
+        if (!resumed_ovl) {
+            ovl_res = carina::v10::discover_overlaps(ec_store, tmp_dir, n_threads, ec_st.emp_eps_hpc, ec_st.sites, ec_st.lengths, ec_st.first);
+            if (!ovl_res.ok) {
+                ec_store.close_mapping();
+                raw_store.close_mapping();
+                cleanup_tmp();
+                return 2;
+            }
+            if (use_ckpt && ckpt_fp != 0ULL) {
+                if (carina::v10::CkptIO::save_ovl(ckpt_dir, ckpt_fp, ovl_res)) {
+                    std::cerr << "[CARINA-CKPT] Saved Stage C (OVL) checkpoint to " << ckpt_dir << "\n";
+                }
+            }
         }
         bool ul_hic_ok = true;
         carina::v10::PhaseHook pre_hook = nullptr;
@@ -576,8 +760,9 @@ int main(int argc, char** argv) {
         auto asm_out = carina::v10::assemble_string_graph(ec_store, ovl_res, trio, n_threads, nullptr, pre_hook);
         const bool trio_was_active = trio.active;
         const uint64_t trio_pat_kmers = trio.n_hap1_kmers, trio_mat_kmers = trio.n_hap2_kmers;
+        trio.release_lookup_tables();
         trio = {};
-        const bool infer_owners = !trio_was_active && (!out_hap1.empty() || !out_hap2.empty());
+        const bool infer_owners = !trio_was_active && (!out_hap1.empty() || !out_hap2.empty() || !out_gfa_hap1.empty() || !out_gfa_hap2.empty() || (!h1_paths.empty() && (!out_gfa.empty() || !out_gfa_noseq.empty())));
         carina::v10::origin::Terminals terminal_span;
         if (infer_owners) terminal_span = carina::v10::origin::terminals(asm_out, ovl_res, ec_store);
         ec_store.close_mapping();
@@ -613,17 +798,9 @@ int main(int argc, char** argv) {
                   << " h2=" << asm_out.hap2_contigs.size()
                   << " circ=" << asm_out.n_circular << "\n";
 
-        // Write GFA v1.0 and release segment strings before polishing to reduce peak WGS RAM.
+        // Release pre-polish unitig GFA strings before polishing to keep peak WGS RAM low;
+        // final GFA v1.0 (--gfa, --gfa-noseq, --gfa-hap1, --gfa-hap2) is emitted AFTER polishing AND Hi-C phasing!
         bool write_ok = true;
-        if (!out_gfa.empty()) {
-            write_ok = carina::v10::write_gfa1(out_gfa, asm_out.gfa_segs, asm_out.gfa_links);
-            if (!write_ok) {
-                std::cerr << "[ERROR] Failed writing output GFA file: " << out_gfa << "\n";
-                raw_store.close_mapping();
-                cleanup_tmp();
-                return 2;
-            }
-        }
         std::vector<carina::v10::GfaSeg>().swap(asm_out.gfa_segs);
         std::vector<carina::v10::GfaLink>().swap(asm_out.gfa_links);
         carina::trim_heap();
@@ -760,7 +937,7 @@ int main(int argc, char** argv) {
                 {&short_store, short_store.empty() ? 0.0 : carina::v10::estimate_hpc_spectrum_from_store(short_store, n_threads).emp_eps_hpc, true},
                 tmp_dir
             );
-            std::vector<carina::v10::ContigLayout>().swap(asm_out.all_layouts);
+            if (out_gfa.empty() && out_gfa_noseq.empty() && out_gfa_hap1.empty() && out_gfa_hap2.empty()) std::vector<carina::v10::ContigLayout>().swap(asm_out.all_layouts);
             for (auto& p : joins) {
                 const int kt = (p.contig < contig_flipped.size()) ? (int)contig_flipped[p.contig] : -1;
                 carina::v10::relocate(p, asm_out.all_contigs[p.contig], nullptr, kt);
@@ -793,8 +970,10 @@ int main(int argc, char** argv) {
                 }
             };
             terminal_span.flipped = std::move(contig_flipped);
-            if (!out_hap1.empty() || infer_owners) materialize(h1_refs, asm_out.hap1_contigs);
-            if (!out_hap2.empty() || infer_owners) materialize(h2_refs, asm_out.hap2_contigs);
+            const bool need_h1 = !out_hap1.empty() || !out_gfa_hap1.empty() || !out_gfa.empty() || !out_gfa_noseq.empty() || infer_owners;
+            const bool need_h2 = !out_hap2.empty() || !out_gfa_hap2.empty() || !out_gfa.empty() || !out_gfa_noseq.empty() || infer_owners;
+            if (need_h1) materialize(h1_refs, asm_out.hap1_contigs);
+            if (need_h2) materialize(h2_refs, asm_out.hap2_contigs);
         }
         const auto instead = short_reads_instead(asm_out.all_contigs);
         raw_store.close_mapping();
@@ -847,7 +1026,61 @@ int main(int argc, char** argv) {
             if (c.source >= 0) carina::v10::list_joins(joins, (size_t)c.source, c.name, c.turned, c.seq.size(), join_rows);
         }
 
-        // Write FASTA and JSON telemetry with strict I/O error checks
+        // Build & write post-polish, post-Hi-C GFA v1.0 with rd:i:, KC:i:, dp:f:, cc:i:, hp:i:, circular L links, and A read-tiling lines!
+        const bool want_any_gfa = !out_gfa.empty() || !out_gfa_noseq.empty() || !out_gfa_hap1.empty() || !out_gfa_hap2.empty();
+        if (want_any_gfa) {
+            std::vector<uint8_t> in_h1(asm_out.all_contigs.size(), 0u), in_h2(asm_out.all_contigs.size(), 0u);
+            for (const auto& c : asm_out.hap1_contigs) if (c.source >= 0 && (size_t)c.source < in_h1.size()) in_h1[(size_t)c.source] = 1u;
+            for (const auto& c : asm_out.hap2_contigs) if (c.source >= 0 && (size_t)c.source < in_h2.size()) in_h2[(size_t)c.source] = 1u;
+            auto emit_contig_gfa = [&](const std::string& path, const std::vector<carina::v10::ContigRecord>& ctgs,
+                                       int8_t forced_hap, bool noseq) -> bool {
+                if (path.empty()) return true;
+                std::vector<carina::v10::GfaSeg> segs;
+                std::vector<carina::v10::GfaLink> links;
+                std::vector<carina::v10::GfaAlign> aligns;
+                segs.reserve(ctgs.size());
+                for (size_t i = 0; i < ctgs.size(); ++i) {
+                    const auto& c = ctgs[i];
+                    if (c.seq.empty()) continue;
+                    int8_t hp = forced_hap;
+                    if (hp < 0) {
+                        const size_t src = (c.source >= 0 && (size_t)c.source < in_h1.size()) ? (size_t)c.source : i;
+                        const bool a1 = src < in_h1.size() && in_h1[src] != 0u;
+                        const bool a2 = src < in_h2.size() && in_h2[src] != 0u;
+                        hp = (a1 && !a2) ? (int8_t)1 : (a2 && !a1) ? (int8_t)2 : (int8_t)0;
+                    }
+                    const uint8_t cc = (uint8_t)std::clamp(c.dosage, 1, 3);
+                    segs.push_back({c.name, c.seq, (float)std::max(0.0, c.mean_depth), cc, hp});
+                    if (c.is_circular) links.push_back({c.name, '+', c.name, '+', 0});
+                    const size_t lay_idx = (c.source >= 0 && (size_t)c.source < asm_out.all_layouts.size())
+                        ? (size_t)c.source : (i < asm_out.all_layouts.size() ? i : SIZE_MAX);
+                    if (lay_idx != SIZE_MAX) {
+                        const bool fl = (lay_idx < terminal_span.flipped.size() && terminal_span.flipped[lay_idx] != 0u) ^ c.turned;
+                        const uint64_t clen = (uint64_t)c.seq.size();
+                        for (const auto& lr : asm_out.all_layouts[lay_idx].reads) {
+                            const int64_t b0 = std::max<int64_t>(0, lr.c_beg);
+                            const int64_t e0 = std::max<int64_t>(b0, lr.c_end);
+                            const uint64_t span = (uint64_t)(e0 - b0);
+                            const uint64_t pos = fl ? (clen > (uint64_t)e0 ? clen - (uint64_t)e0 : 0ULL) : std::min(clen, (uint64_t)b0);
+                            const char ori = ((lr.rc != 0u) ^ fl) ? '-' : '+';
+                            aligns.push_back({c.name, pos, ori, lr.rid, 0u, (uint32_t)std::min<uint64_t>(span, UINT32_MAX)});
+                        }
+                    }
+                }
+                return carina::v10::write_gfa1(path, segs, links, noseq, &aligns);
+            };
+            write_ok = emit_contig_gfa(out_gfa, asm_out.all_contigs, -1, false)
+                    && emit_contig_gfa(out_gfa_noseq, asm_out.all_contigs, -1, true)
+                    && emit_contig_gfa(out_gfa_hap1, asm_out.hap1_contigs, 1, false)
+                    && emit_contig_gfa(out_gfa_hap2, asm_out.hap2_contigs, 2, false);
+            if (!write_ok) {
+                std::cerr << "[ERROR] Failed writing post-polish GFA output file(s)\n";
+                cleanup_tmp();
+                return 2;
+            }
+        }
+
+        // Write FASTA (plain or native .gz) and JSON telemetry with strict I/O error checks
         write_ok = carina::v10::write_fasta_records(out_fa, asm_out.all_contigs);
         if (write_ok && !out_primary.empty()) write_ok = carina::v10::write_fasta_records(out_primary, asm_out.primary_contigs);
         if (write_ok && !out_hap1.empty())    write_ok = carina::v10::write_fasta_records(out_hap1, asm_out.hap1_contigs);
@@ -861,6 +1094,13 @@ int main(int argc, char** argv) {
 
         double total_s = elapsed();
         if (!out_stats.empty()) {
+            std::vector<uint64_t> all_lens;
+            all_lens.reserve(asm_out.all_contigs.size());
+            uint64_t all_tot_bp = 0, all_n50 = 0;
+            for (const auto& c : asm_out.all_contigs) { all_lens.push_back(c.seq.size()); all_tot_bp += c.seq.size(); }
+            std::sort(all_lens.begin(), all_lens.end(), std::greater<uint64_t>());
+            uint64_t acc_bp = 0;
+            for (uint64_t l : all_lens) { acc_bp += l; if (acc_bp * 2ULL >= all_tot_bp) { all_n50 = l; break; } }
             std::ofstream sfs(out_stats);
             sfs << std::fixed << std::setprecision(5);
             sfs << "{\n"
@@ -874,6 +1114,8 @@ int main(int argc, char** argv) {
                 << "  \"n_short_reads\": " << short_reads[0] << ",\n"
                 << "  \"short_bases\": " << short_reads[1] << ",\n"
                 << "  \"n_contigs\": " << asm_out.all_contigs.size() << ",\n"
+                << "  \"total_bp\": " << all_tot_bp << ",\n"
+                << "  \"n50\": " << all_n50 << ",\n"
                 << "  \"n_primary\": " << n_pri_out << ",\n"
                 << "  \"n_hap1\": " << n_h1_out << ",\n"
                 << "  \"n_hap2\": " << n_h2_out << ",\n"
@@ -903,5 +1145,28 @@ int main(int argc, char** argv) {
                   << " h2=" << n_h2_out
                   << " circular=" << asm_out.n_circular << "\n";
         return 0;
+    }
+}
+
+int main(int argc, char** argv) {
+    std::atexit(Scratch::remove); // OpenMP exits by itself where it gets no threads
+    // What is thrown among threads ends the program here, not in the handler below: it ends as an error all the same.
+    std::set_terminate([] {
+        try {
+            if (const auto e = std::current_exception()) std::rethrow_exception(e);
+            std::cerr << "[ERROR] Terminated\n";
+        } catch (const std::exception& e) {
+            std::cerr << "[ERROR] " << e.what() << "\n";
+        } catch (...) {
+            std::cerr << "[ERROR] Unknown exception\n";
+        }
+        Scratch::remove();
+        std::_Exit(2);
+    });
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] " << e.what() << "\n";
+        return 2;
     }
 }

@@ -2066,8 +2066,9 @@ struct StringGraphEngine {
     // this stretch is assumed. And a circle may be there in any number, from a single read to all of them, while a chromosome
     // passes it a whole number of times. None if the reads fit any other number better: then the copies are not counted right.
     double part_of_chromosome(const ReadCount& s, int32_t times) const {
-        double all = s.expected / (double)times, closed = 0.5 * all;
+        double all = s.expected / (double)times, closed = 0.0;
         for (const UnitigNode& U : unitigs) if (U.alive && U.copies > 0 && (U.copies > 1) == (times > 1)) (U.is_circular ? closed : all) += U.expected / (double)U.copies;
+        if (closed == 0.0) closed = 0.5 * (s.expected / (double)times);
         const double number = s.found * std::log(s.expected) - s.expected - std::lgamma(s.found) + std::log(std::log((double)store.size()));
         return number > 0.0 ? std::log1p(all / closed * std::exp(number)) : 0.0;
     }

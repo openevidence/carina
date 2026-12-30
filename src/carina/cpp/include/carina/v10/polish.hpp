@@ -17,7 +17,12 @@
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
+#include <array>
+#include <atomic>
+#include <fcntl.h>
 #include <iostream>
+#include <mutex>
+#include <unistd.h>
 #include <string>
 #include <utility>
 #include <vector>
@@ -86,6 +91,117 @@ static inline void collect_local_window_anchors(
         if (hits >= 4) out_anc.resize(out_anc.size() - (size_t)hits);
     }
 }
+
+// Votes of a genome too large for memory, on disk by stretches of the contigs.
+constexpr size_t kPolShards = 32;
+struct PolRecHdr { uint64_t tile; uint32_t n_spans, n_excs, n_ins_obs, n_ins_tok; };
+struct PolSpillShards {
+    std::array<std::mutex, kPolShards> mu;
+    std::array<int, kPolShards> fds;
+    std::array<std::string, kPolShards> paths;
+    std::array<uint64_t, kPolShards> bytes_written{}, bytes_advised{};
+    std::atomic<bool> io_err{false};
+    bool active = false;
+    PolSpillShards() { fds.fill(-1); }
+    ~PolSpillShards() { close_all(); }
+    PolSpillShards(const PolSpillShards&) = delete;
+    PolSpillShards& operator=(const PolSpillShards&) = delete;
+    void init(const std::string& dir, bool enable) {
+        close_all();
+        if (!enable || dir.empty()) return;
+        for (size_t b = 0; b < kPolShards; ++b) {
+            std::string p = dir + "/polvt_" + std::to_string(b) + "_" + std::to_string((long)::getpid()) + ".tmp";
+            int fd = ::open(p.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+            if (fd < 0) { close_all(); return; }
+            fds[b] = fd;
+            paths[b] = std::move(p);
+        }
+        active = true;
+    }
+    static void put(std::vector<uint8_t>& out, size_t tile, const RangeVotes& rv) {
+        const PolRecHdr hdr{(uint64_t)tile, (uint32_t)rv.spans.size(), (uint32_t)rv.exceptions.size(),
+                            (uint32_t)rv.insertions.obs.size(), (uint32_t)rv.insertions.bases.size()};
+        auto add_b = [&](const void* p, size_t len) {
+            if (!len) return;
+            const size_t old = out.size(); out.resize(old + len); std::memcpy(out.data() + old, p, len);
+        };
+        add_b(&hdr, sizeof(hdr));
+        add_b(rv.spans.data(), rv.spans.size() * sizeof(RangeVotes::Span));
+        add_b(rv.exceptions.data(), rv.exceptions.size() * sizeof(RangeVotes::Exception));
+        add_b(rv.insertions.obs.data(), rv.insertions.obs.size() * sizeof(InsObs));
+        add_b(rv.insertions.bases.data(), rv.insertions.bases.size() * sizeof(uint8_t));
+        add_b(rv.insertions.runs.data(), rv.insertions.runs.size() * sizeof(uint16_t));
+    }
+    void append(size_t b, const std::vector<uint8_t>& buf) {
+        if (buf.empty() || !active || fds[b] < 0) return;
+        std::lock_guard<std::mutex> lk(mu[b]);
+        const uint8_t* p = buf.data();
+        size_t rem = buf.size();
+        while (rem > 0) {
+            ssize_t w = ::write(fds[b], p, rem);
+            if (w <= 0) { if (w < 0 && errno == EINTR) continue; io_err.store(true, std::memory_order_relaxed); return; }
+            p += w; rem -= (size_t)w;
+        }
+        bytes_written[b] += buf.size();
+#if defined(__linux__)
+        if (bytes_written[b] - bytes_advised[b] >= (16ULL << 20)) {
+            (void)::posix_fadvise(fds[b], (off_t)bytes_advised[b], (off_t)(bytes_written[b] - bytes_advised[b]), POSIX_FADV_DONTNEED);
+            bytes_advised[b] = bytes_written[b];
+        }
+#endif
+    }
+    bool load_window(size_t b_lo, size_t b_hi, VoteMap& dst, bool drop_cache) {
+        VoteMap().swap(dst);
+        std::vector<uint8_t> raw;
+        RangeVotes tmp;
+        for (size_t b = b_lo; b < b_hi; ++b) {
+            const uint64_t sz = bytes_written[b];
+            if (sz == 0) continue;
+            if (fds[b] < 0) return false;
+            raw.resize((size_t)sz);
+            uint64_t off = 0;
+            while (off < sz) {
+                ssize_t r = ::pread(fds[b], raw.data() + off, (size_t)(sz - off), (off_t)off);
+                if (r <= 0) { if (r < 0 && errno == EINTR) continue; return false; }
+                off += (uint64_t)r;
+            }
+#if defined(__linux__)
+            if (drop_cache) (void)::posix_fadvise(fds[b], 0, 0, POSIX_FADV_DONTNEED);
+#endif
+            const uint8_t* ptr = raw.data();
+            const uint8_t* end = ptr + raw.size();
+            while (ptr < end) {
+                PolRecHdr hdr;
+                std::memcpy(&hdr, ptr, sizeof(hdr)); ptr += sizeof(hdr);
+                tmp.spans.resize(hdr.n_spans);
+                if (hdr.n_spans) { std::memcpy(tmp.spans.data(), ptr, hdr.n_spans * sizeof(RangeVotes::Span)); ptr += hdr.n_spans * sizeof(RangeVotes::Span); }
+                tmp.exceptions.resize(hdr.n_excs);
+                if (hdr.n_excs) { std::memcpy(tmp.exceptions.data(), ptr, hdr.n_excs * sizeof(RangeVotes::Exception)); ptr += hdr.n_excs * sizeof(RangeVotes::Exception); }
+                tmp.insertions.obs.resize(hdr.n_ins_obs);
+                if (hdr.n_ins_obs) { std::memcpy(tmp.insertions.obs.data(), ptr, hdr.n_ins_obs * sizeof(InsObs)); ptr += hdr.n_ins_obs * sizeof(InsObs); }
+                tmp.insertions.bases.resize(hdr.n_ins_tok);
+                if (hdr.n_ins_tok) { std::memcpy(tmp.insertions.bases.data(), ptr, hdr.n_ins_tok * sizeof(uint8_t)); ptr += hdr.n_ins_tok * sizeof(uint8_t); }
+                tmp.insertions.runs.resize(hdr.n_ins_tok);
+                if (hdr.n_ins_tok) { std::memcpy(tmp.insertions.runs.data(), ptr, hdr.n_ins_tok * sizeof(uint16_t)); ptr += hdr.n_ins_tok * sizeof(uint16_t); }
+                auto& d = dst[(size_t)hdr.tile];
+                d.spans.insert(d.spans.end(), tmp.spans.begin(), tmp.spans.end());
+                d.exceptions.insert(d.exceptions.end(), tmp.exceptions.begin(), tmp.exceptions.end());
+                const uint32_t tok_base = (uint32_t)d.insertions.bases.size();
+                for (auto o : tmp.insertions.obs) { o.tok_off += tok_base; d.insertions.obs.push_back(o); }
+                d.insertions.bases.insert(d.insertions.bases.end(), tmp.insertions.bases.begin(), tmp.insertions.bases.end());
+                d.insertions.runs.insert(d.insertions.runs.end(), tmp.insertions.runs.begin(), tmp.insertions.runs.end());
+            }
+        }
+        return true;
+    }
+    void close_all() noexcept {
+        for (size_t b = 0; b < kPolShards; ++b) {
+            if (fds[b] >= 0) { ::close(fds[b]); fds[b] = -1; }
+            if (!paths[b].empty()) { ::unlink(paths[b].c_str()); paths[b].clear(); }
+        }
+        active = false;
+    }
+};
 
 } // namespace detail
 
@@ -250,7 +366,24 @@ static inline uint64_t polish_contigs(
 
     const HpcSeedParams sp = calibrate_hpc_seed(tot_c_rle * 20ULL, emp_eps_hpc, 51);
     uint64_t n_keys = 0;
-    std::vector<VoteMap> streams((size_t)nt);
+    const bool spill_pol = (!tmp_dir.empty() && raw_store.total_raw_bases >= (32ULL << 30) && n_tiles >= 512u);
+    auto pol_shard_of = [&](size_t tile) noexcept -> size_t {
+        return tile * kPolShards / std::max<size_t>(1, n_tiles);
+    };
+    PolSpillShards pol_spill;
+    pol_spill.init(tmp_dir, spill_pol);
+    const bool use_pol_spill = pol_spill.active;
+    auto flush_vote_map = [&](VoteMap& vm, std::array<std::vector<uint8_t>, kPolShards>& bufs) {
+        if (vm.empty()) return;
+        for (const auto& [tile, rv] : vm) {
+            const size_t b = pol_shard_of(tile);
+            auto& out = bufs[b];
+            PolSpillShards::put(out, tile, rv);
+            if (out.size() >= (256ULL << 10)) { pol_spill.append(b, out); out.clear(); }
+        }
+        vm.clear();
+    };
+    std::vector<VoteMap> streams(use_pol_spill ? 1u : (size_t)nt);
     {
         HpcIndex cidx;
         cidx.build_from_contigs(c_rle, sp.K, sp.W, n_threads);
@@ -261,6 +394,9 @@ static inline uint64_t polish_contigs(
         #pragma omp parallel num_threads(n_threads)
         {
             const int tid = omp_get_thread_num();
+            VoteMap tl_vm;
+            std::array<std::vector<uint8_t>, kPolShards> pol_bufs;
+            size_t local_batches = 0;
             carina::RLESeq R_fwd, R_rc;
             std::vector<HpcMin> mins;
             HitAxes chits;
@@ -411,16 +547,24 @@ static inline uint64_t polish_contigs(
                     for (size_t x = 0; x < weights.size(); ++x) {
                         const uint8_t wq = weights[x].second;
                         if (wq == 0 && contigs[cc.cid].is_circular) continue; // only the coverage of an end asks for it
-                        route_votes(streams[(size_t)tid], tile_base[cc.cid], c_rle[cc.cid], cc.rc ? R_rc : R_fwd,
+                        route_votes(use_pol_spill ? tl_vm : streams[(size_t)tid], tile_base[cc.cid], c_rle[cc.cid], cc.rc ? R_rc : R_fwd,
                                     weights.size() == 1 ? sa.aln : part_of(sa.aln, x == 0 ? 0 : weights[x].first, x + 1 < weights.size() ? weights[x + 1].first : Lr), wq, kMaxInsRle);
                     }
                 }
                 }
-
+                const auto w = pages[batch];
+                if (w.begin() != w.end()) raw_store.release_reads(*w.begin(), *(w.end() - 1));
+                if (use_pol_spill && ((++local_batches & 7u) == 0u)) flush_vote_map(tl_vm, pol_bufs);
+            }
+            if (use_pol_spill) {
+                flush_vote_map(tl_vm, pol_bufs);
+                for (size_t b = 0; b < kPolShards; ++b) if (!pol_bufs[b].empty()) { pol_spill.append(b, pol_bufs[b]); std::vector<uint8_t>().swap(pol_bufs[b]); }
             }
         }
         raw_store.release_page_cache();
     }
+    std::vector<size_t>().swap(anc_off);
+    std::vector<ReadLayoutAnchor>().swap(anc_list);
     carina::trim_heap();
 
     std::vector<VoteSweep> sweeps((size_t)nt);
@@ -459,8 +603,9 @@ static inline uint64_t polish_contigs(
         }
     };
     static_assert(kVoteTile == RunLengthModel::kBlock);
+    if (use_pol_spill && pol_spill.io_err.load(std::memory_order_relaxed)) throw std::runtime_error("Failed writing polish vote spill shard");
     RunLengthModel run_lengths;
-    run_lengths.learn(n_tiles, [&](uint64_t block, const auto& wanted, const auto& visit) {
+    auto rl_visit = [&](uint64_t block, const auto& wanted, const auto& visit) {
         auto& sweep = sweeps[(size_t)omp_get_thread_num()];
         const auto [cid, start, stop] = sweep_tile((size_t)block, sweep);
         const auto& CR = c_rle[(size_t)cid];
@@ -472,7 +617,16 @@ static inline uint64_t polish_contigs(
             observed_runs(sweep, start, p, lr, o);
             if (!o.empty()) visit(i, carina::base2code(CR.bases[p]), o, (int)CR.runs[p]);
         }
-    }, n_threads);
+    };
+    if (use_pol_spill) {
+        run_lengths.learn_sharded(n_tiles, kPolShards, pol_shard_of, [&](size_t b0, size_t b1) {
+            if (!pol_spill.load_window(b0, b1, streams[0], false)) throw std::runtime_error("Failed reading polish vote spill shard");
+        }, rl_visit, n_threads);
+        VoteMap().swap(streams[0]);
+        carina::trim_heap();
+    } else {
+        run_lengths.learn(n_tiles, rl_visit, n_threads);
+    }
 
     // One tile of a contig, as the votes have it.
     struct Piece {
@@ -491,8 +645,16 @@ static inline uint64_t polish_contigs(
         }
         const size_t first = tile_base[(size_t)c_start], last = tile_base[(size_t)c_end];
         std::vector<Piece> pieces(last - first);
+        const size_t b_grp_lo = (use_pol_spill && first < last) ? pol_shard_of(first) : 0u;
+        const size_t b_grp_hi = (use_pol_spill && first < last) ? (pol_shard_of(last - 1u) + 1u) : 1u;
+        for (size_t b_cur = b_grp_lo; b_cur < b_grp_hi; b_cur += 2u) {
+        const size_t b_end = std::min(b_grp_hi, b_cur + 2u);
+        if (use_pol_spill && first < last) {
+            if (!pol_spill.load_window(b_cur, b_end, streams[0], false)) throw std::runtime_error("Failed reading polish vote spill shard");
+        }
         #pragma omp parallel for num_threads(n_threads) reduction(+:all_ins,all_del,all_sub,all_hp) schedule(dynamic)
         for (size_t tile = first; tile < last; ++tile) {
+            if (use_pol_spill && (pol_shard_of(tile) < b_cur || pol_shard_of(tile) >= b_end)) continue;
             auto& sweep = sweeps[(size_t)omp_get_thread_num()];
             const auto [cid, start, stop] = sweep_tile(tile, sweep, true);
             const auto& CR = c_rle[(size_t)cid];
@@ -614,9 +776,14 @@ static inline uint64_t polish_contigs(
         }
         carina::trim_heap();
 
-        #pragma omp parallel for num_threads(n_threads) schedule(static)
-        for (int t = 0; t < nt; ++t) for (size_t tile = first; tile < last; ++tile) streams[(size_t)t].erase(tile);
-
+        } // end 2-shard window loop
+        if (use_pol_spill) {
+            VoteMap().swap(streams[0]);
+            carina::trim_heap();
+        } else {
+            #pragma omp parallel for num_threads(n_threads) schedule(static)
+            for (int t = 0; t < nt; ++t) for (size_t tile = first; tile < last; ++tile) streams[(size_t)t].erase(tile);
+        }
         #pragma omp parallel for num_threads(n_threads) reduction(+:all_changed,all_trim) schedule(dynamic)
         for (int cid = c_start; cid < c_end; ++cid) {
             auto& contig = contigs[(size_t)cid];
@@ -664,7 +831,11 @@ static inline uint64_t polish_contigs(
     }
     std::cerr << "[CARINA-EXT-POL] Votes in " << std::fixed << std::setprecision(2) << std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all0).count()
               << "s (K=" << sp.K << " W=" << sp.W << " keys=" << n_keys << ")\n";
+    pol_spill.close_all();
+    std::vector<VoteMap>().swap(streams);
+    std::vector<VoteSweep>().swap(sweeps);
     std::vector<carina::RLESeq>().swap(c_rle);
+    carina::trim_heap();
     std::vector<size_t>().swap(anc_off);
     std::vector<ReadLayoutAnchor>().swap(anc_list);
 

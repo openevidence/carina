@@ -23,6 +23,7 @@ struct ReadAs {
 
 class FirstReading {
 public:
+    friend struct CkptIO;
     void add(const std::vector<ReadAs>& of_next_read, size_t its_runs) {
         all_.insert(all_.end(), of_next_read.begin(), of_next_read.end());
         from_.push_back(all_.size());
