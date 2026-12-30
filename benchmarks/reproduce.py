@@ -449,14 +449,14 @@ def run_null_and_quick_suite(work_dir: Path, threads: int) -> dict[str, Any]:
             "--out", str(work_dir / "ab_all.fa"),
             "--hap1", str(work_dir / "ab_h1.fa"),
             "--hap2", str(work_dir / "ab_h2.fa"),
-            "--pat", str(yak_a), "--mat", str(yak_b), "--threads", t_par,
+            "--hap1-yak", str(yak_a), "--hap2-yak", str(yak_b), "--threads", t_par,
         ])
         r_ba = run_timed([
             *prefix, "assemble", "--reads", str(fq_dip),
             "--out", str(work_dir / "ba_all.fa"),
             "--hap1", str(work_dir / "ba_h1.fa"),
             "--hap2", str(work_dir / "ba_h2.fa"),
-            "--pat", str(yak_b), "--mat", str(yak_a), "--threads", t_par,
+            "--hap1-yak", str(yak_b), "--hap2-yak", str(yak_a), "--threads", t_par,
         ])
         dab1, lab1 = canonical_fasta_digest(work_dir / "ab_h1.fa")
         dab2, lab2 = canonical_fasta_digest(work_dir / "ab_h2.fa")

@@ -22,7 +22,7 @@ carina assemble --reads reads.fastq.gz --out assembly.fasta --threads 16
 
 # Phased diploid assembly with parental k-mer tables (Trio) or Hi-C read pairs
 carina assemble --reads reads.fastq.gz --out all.fa --primary pri.fa --hap1 hap1.fa --hap2 hap2.fa \
-    --pat pat.yak --mat mat.yak --threads 32
+    --hap1-yak pat.yak --hap2-yak mat.yak --threads 32
 
 carina assemble --reads reads.fastq.gz --out all.fa --primary pri.fa --hap1 hap1.fa --hap2 hap2.fa \
     --h1 hic_R1.fastq.gz --h2 hic_R2.fastq.gz --threads 32
