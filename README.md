@@ -1,5 +1,7 @@
 # CARINA
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 **Genome assembly with zero tuning knobs across PacBio HiFi, Oxford Nanopore, Illumina paired-end, hybrid, parental Trio, Hi-C, and polyploid genomes.**
 
 CARINA (`carina-asm`) is a single C++20 and OpenMP assembler with a lightweight Python command-line interface. You give it your reads, and it infers seed spacing, error rates, coverage copy numbers, pore-strand consensus, ploidy, and haplotype phasing straight from the data. There are no technology flags, no manual thresholds, and no dataset-specific branches.
