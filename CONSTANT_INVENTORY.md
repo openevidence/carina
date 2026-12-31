@@ -1,6 +1,6 @@
-# CARINA v1.6.0 Fixed C++ Constant Inventory (`C3_CONSTANT_AUDIT.md`)
+# CARINA Fixed C++ Constant Inventory
 
-Mechanically generated from `src/carina/cpp/` at locked engine SHA `6d9e0d102c460a3c39a585b68e24a5040d4f4c47` (`317` `constexpr` constants; `0` line mismatches). None depends on a dataset. Rows marked `CLIFF/HEURISTIC` are thresholds or scales that are not derived; those that say so have not been swept.
+Mechanically generated from `src/carina/cpp/` at locked engine SHA `v1.6.0` (`317` `constexpr` constants; `0` line mismatches). None depends on a dataset. Rows marked `CLIFF/HEURISTIC` are thresholds or scales that are not derived; those that say so have not been swept.
 
 | Location | Symbol | Value | Class | Role |
 |---|---|---|---|---|

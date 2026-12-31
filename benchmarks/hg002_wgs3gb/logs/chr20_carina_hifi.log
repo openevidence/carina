@@ -1,8 +1,0 @@
-[CARINA-EXT] Loaded 124835 reads (2.00 Gb raw, 1.40 Gb RLE) in 19.37s | EM+BIC regimes M=4
-[CARINA-EXT-EC] Round 1 index built in 6.43s (K=25 W=51 med_occ=33 keys=1613871 post=48223326)
-[CARINA-EXT-EC] Round 1/2 done in 121.06s | emp_eps=0.00 changed_bp=1160261428 (58.13%)
-[CARINA-EXT-OVL] Index built in 5.53s (K=25 W=51 med_occ=33 keys=1611479 post=48381296)
-[CARINA-EXT-OVL] Done in 136.12s | non_cont=30800 dovetails=151370 cross_cut=1841156 chim_cut=136 emp_eps_post=0.00
-[CARINA-EXT-SG] Assembled in 4.27s | non_cont=30800 irred=31628 raw_utgs=4950 tips=238 err_bub=240 dip_bub=385 | all=1277 pri=1501 h1=528 h2=835 circ=1
-[CARINA-EXT-POL] Streamed exact-median MAP polish in 28.50s | bases_changed=19907
-[CARINA-EXT] Done in 314.11s | contigs=1277 pri=1501 h1=528 h2=835 circular=1

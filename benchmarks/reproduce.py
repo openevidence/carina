@@ -77,8 +77,8 @@ PUBLIC_DATASETS: list[dict[str, Any]] = [
         "id": "vcholerae_ont",
         "label": "V. cholerae (ONT R10.4.1)",
         "tech": "ont",
-        "accession": "SRR26899094",
-        "urls": ["http://ftp.sra.ebi.ac.uk/vol1/fastq/SRR268/094/SRR26899094/SRR26899094_1.fastq.gz"],
+        "accession": "SRR26899144",
+        "urls": ["https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR268/044/SRR26899144/SRR26899144_1.fastq.gz"],
         "incumbent": "flye",
         "genome_size": "4m",
     },
@@ -137,8 +137,8 @@ PUBLIC_DATASETS: list[dict[str, Any]] = [
         "id": "spombe_hifi",
         "label": "S. pombe (PacBio HiFi)",
         "tech": "hifi",
-        "accession": "SRR18210325",
-        "urls": ["http://ftp.sra.ebi.ac.uk/vol1/fastq/SRR182/025/SRR18210325/SRR18210325_subreads.fastq.gz"],
+        "accession": "SRR34654306",
+        "urls": ["https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR346/006/SRR34654306/SRR34654306_subreads.fastq.gz"],
         "incumbent": "hifiasm",
         "genome_size": "13m",
     },
@@ -208,11 +208,11 @@ def compute_n50(lengths: list[int]) -> int:
 
 
 def run_timed(cmd: list[str], cwd: Path | None = None) -> dict[str, Any]:
-    """Run a subprocess in isolation and capture wall time and child peak RSS."""
+    """Run a subprocess in isolation and capture wall time and peak child RSS portably."""
     t0 = time.perf_counter()
     time_bin = Path("/usr/bin/time")
     rss_kib: int | None = None
-    if time_bin.exists():
+    if sys.platform.startswith("linux") and time_bin.exists():
         proc = subprocess.run(
             [str(time_bin), "-v", *cmd],
             cwd=str(cwd) if cwd else None,
@@ -535,7 +535,24 @@ def run_incumbent(tool: str, ds: dict[str, Any], inputs: list[Path], out_dir: Pa
         if not exe:
             return {"skipped": True, "hint": INCUMBENT_HINTS["hifiasm"]}
         pref = out_dir / "hifiasm"
-        res = run_timed([exe, "-t", str(threads), "-o", str(pref), *[str(p) for p in inputs]])
+        hi_inputs = list(inputs)
+        if any(p.suffix.lower() == ".bam" for p in hi_inputs):
+            samtools = shutil.which("samtools")
+            if not samtools:
+                return {"skipped": True, "hint": "hifiasm requires FASTQ input; install `samtools` to convert .bam -> .fastq"}
+            converted: list[Path] = []
+            for idx, p in enumerate(hi_inputs):
+                if p.suffix.lower() == ".bam":
+                    fq = out_dir / f"hifiasm_in_{idx}.fastq"
+                    with open(fq, "wb") as fo:
+                        cproc = subprocess.run([samtools, "fastq", "-@", str(threads), str(p)], stdout=fo, stderr=subprocess.PIPE)
+                    if cproc.returncode != 0:
+                        return {"rc": cproc.returncode, "wall_s": 0.0, "peak_rss_gib": None, "stderr_tail": "samtools fastq failed"}
+                    converted.append(fq)
+                else:
+                    converted.append(p)
+            hi_inputs = converted
+        res = run_timed([exe, "-t", str(threads), "-o", str(pref), *[str(p) for p in hi_inputs]])
         gfa = out_dir / "hifiasm.bp.p_ctg.gfa"
         fa = out_dir / "hifiasm.fa"
         if gfa.exists():
@@ -584,12 +601,16 @@ def run_all_benchmarks(data_dir: Path, threads: int, selected: set[str] | None, 
         ds_out = run_dir / ds["id"]
         ds_out.mkdir(parents=True, exist_ok=True)
         carina_fa = ds_out / "carina.fa"
+        carina_pri = ds_out / "carina.pri.fa"
         cmd = [*prefix, "assemble", "--reads", str(local_inputs[0])]
         if len(local_inputs) == 2:
             cmd += ["--reads2", str(local_inputs[1])]
         cmd += ["--out", str(carina_fa), "--threads", str(threads)]
+        if ds.get("tech") in ("hifi", "ont"):
+            cmd += ["--primary", str(carina_pri)]
         c_res = run_timed(cmd)
-        _, c_lens = canonical_fasta_digest(carina_fa)
+        eval_fa = carina_pri if (ds.get("tech") in ("hifi", "ont") and carina_pri.exists()) else carina_fa
+        _, c_lens = canonical_fasta_digest(eval_fa)
         c_row = {**c_res, "n_contigs": len(c_lens), "total_bp": sum(c_lens), "n50_bp": compute_n50(c_lens)}
         inc_row = run_incumbent(ds["incumbent"], ds, local_inputs, ds_out / "incumbent", threads)
         rows.append({"dataset": ds["id"], "label": ds["label"], "accession": ds["accession"], "carina": c_row, ds["incumbent"]: inc_row})
