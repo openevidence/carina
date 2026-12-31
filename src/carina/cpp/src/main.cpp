@@ -15,8 +15,10 @@
 #include "carina/v10/unphased_joins.hpp"
 #include "carina/v10/read_choice.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <fcntl.h>
 #include <filesystem>
@@ -37,6 +39,48 @@
 
 using namespace carina;
 
+
+// Makes `dir` if needed and proves that a file can be made in it: create_directories() alone is content with a
+// directory that is there and read-only.
+static bool ensure_writable_dir(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec || !std::filesystem::is_directory(dir, ec) || ec) {
+        std::cerr << "[ERROR] Failed creating directory " << dir << (ec ? ": " + ec.message() : std::string()) << "\n";
+        return false;
+    }
+    const std::string probe = dir + "/.carina_write_probe_" + std::to_string((long)::getpid());
+    const int fd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        std::cerr << "[ERROR] Directory " << dir << " is not writable: " << std::strerror(errno) << "\n";
+        return false;
+    }
+    const bool closed = ::close(fd) == 0;
+    const bool removed = ::unlink(probe.c_str()) == 0;
+    if (!closed || !removed) std::cerr << "[ERROR] Directory " << dir << " is not writable: " << std::strerror(errno) << "\n";
+    return closed && removed;
+}
+
+// A writable --haplotypes-dir without the hap<number>.fa[.gz] of an earlier run, whose ploidy may have been higher.
+// Nothing else in it is touched.
+static bool prepare_haplotypes_dir(const std::string& dir) {
+    if (!ensure_writable_dir(dir)) return false;
+    auto is_haplotype_file = [](const std::string& name) {
+        if (name.rfind("hap", 0) != 0) return false;
+        const size_t end = name.find_first_not_of("0123456789", 3);
+        return end != std::string::npos && end > 3 && (name.compare(end, std::string::npos, ".fa") == 0 || name.compare(end, std::string::npos, ".fa.gz") == 0);
+    };
+    std::error_code ec;
+    std::vector<std::filesystem::path> stale;
+    for (std::filesystem::directory_iterator it(dir, ec), last; !ec && it != last; it.increment(ec)) {
+        std::error_code type_ec;
+        const auto type = it->symlink_status(type_ec).type();
+        if ((type == std::filesystem::file_type::regular || type == std::filesystem::file_type::symlink) && is_haplotype_file(it->path().filename().string())) stale.push_back(it->path());
+    }
+    for (const auto& file : stale) if (!ec) std::filesystem::remove(file, ec);
+    if (ec) std::cerr << "[ERROR] Failed clearing earlier haplotypes from " << dir << ": " << ec.message() << "\n";
+    return !ec;
+}
 
 static std::vector<std::string> split_read_paths(const std::vector<std::string>& raw_list) {
     std::vector<std::string> out;
@@ -202,7 +246,7 @@ static int run(int argc, char** argv) {
 #if defined(__GLIBC__)
     mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024);
 #endif
-    std::string maternal_fq, paternal_fq, out_hap1, out_hap2, out_primary, out_joins;
+    std::string maternal_fq, paternal_fq, out_hap1, out_hap2, out_haps_dir, out_primary, out_joins;
     std::string hap1_yak, hap2_yak, tmp_dir, ckpt_dir;
     bool force_ext_mem = false;
     int n_threads = std::max(1, omp_get_max_threads());
@@ -222,6 +266,7 @@ static int run(int argc, char** argv) {
         else if (a == "--paternal" && i + 1 < argc) paternal_fq = argv[++i];
         else if ((a == "--out-hap1" || a == "--hap1") && i + 1 < argc) out_hap1 = argv[++i];
         else if ((a == "--out-hap2" || a == "--hap2") && i + 1 < argc) out_hap2 = argv[++i];
+        else if (a == "--haplotypes-dir" && i + 1 < argc) out_haps_dir = argv[++i];
         else if (a == "--primary" && i + 1 < argc) out_primary = argv[++i];
         else if (a == "--unphased-joins" && i + 1 < argc) out_joins = argv[++i];
         else if (a == "--hap1-yak" && i + 1 < argc) hap1_yak = argv[++i];
@@ -310,13 +355,13 @@ static int run(int argc, char** argv) {
         return 2;
     }
     auto wants_long_read_output = [&]() { // files that only the long-read engine writes
-        const char* option = !out_primary.empty() ? "--primary" : !out_joins.empty() ? "--unphased-joins" : nullptr;
+        const char* option = !out_primary.empty() ? "--primary" : !out_joins.empty() ? "--unphased-joins" : !out_haps_dir.empty() ? "--haplotypes-dir" : nullptr;
         if (option) std::cerr << "[ERROR] " << option << " requires long reads (>= 605 bp).\n";
         return option != nullptr;
     };
 
     auto write_nothing = [&]() { // every file that was asked for, without a contig
-        bool ok = true;
+        bool ok = out_haps_dir.empty() || prepare_haplotypes_dir(out_haps_dir);
         auto each = [&ok](std::initializer_list<const std::string*> files, const auto& write) {
             for (const auto* file : files) if (!file->empty() && !write(*file)) {
                 std::cerr << "[ERROR] Failed writing " << *file << "\n";
@@ -328,7 +373,7 @@ static int run(int argc, char** argv) {
         each({&out_joins}, [](const std::string& f) { return std::ofstream(f).good(); });
         each({&out_stats}, [](const std::string& f) {
             std::ofstream out(f);
-            out << "{\n  \"mode\": \"empty\",\n  \"regimes_M\": 0,\n  \"n_contigs\": 0,\n  \"n_circular\": 0,\n  \"elapsed_s\": 0.0\n}\n";
+            out << "{\n  \"mode\": \"empty\",\n  \"inferred_ploidy\": 0,\n  \"regimes_M\": 0,\n  \"n_contigs\": 0,\n  \"n_circular\": 0,\n  \"elapsed_s\": 0.0\n}\n";
             return out.flush().good();
         });
         return ok;
@@ -558,7 +603,7 @@ static int run(int argc, char** argv) {
             if (carina_short::assemble_short_part(first_mates, read2_paths, carina_ext::kLongRead, fa, gfa, stats, n_threads, gfa_noseq, &depth) != 0 || !read_contigs(fa, others)) return 2;
             const HeldWords by_short(others, [](const auto& c) -> const std::string& { return c.seq; }, n_threads);
             if (by_short.of(short_store, n_threads).held + by_short.of(raw_store, n_threads).held <= held.held + by_long.of(raw_store, n_threads).held) return {};
-            const char* const needs_long = has_raw_parents || !hap1_yak.empty() ? "parental data" : has_ul_hic ? "--ul, --h1 and --h2" : !out_primary.empty() ? "--primary" : !out_joins.empty() ? "--unphased-joins" : nullptr;
+            const char* const needs_long = has_raw_parents || !hap1_yak.empty() ? "parental data" : has_ul_hic ? "--ul, --h1 and --h2" : !out_primary.empty() ? "--primary" : !out_joins.empty() ? "--unphased-joins" : !out_haps_dir.empty() ? "--haplotypes-dir" : nullptr;
             if (needs_long) {
                 std::cerr << (contigs.empty() ? "[ERROR]" : "[WARNING]") << " The long reads (>= " << carina_ext::kLongRead << " bp) are too few to assemble what the short reads show, and "
                           << needs_long << " cannot be used with short reads alone.\n";
@@ -762,7 +807,11 @@ static int run(int argc, char** argv) {
         const uint64_t trio_pat_kmers = trio.n_hap1_kmers, trio_mat_kmers = trio.n_hap2_kmers;
         trio.release_lookup_tables();
         trio = {};
-        const bool infer_owners = !trio_was_active && (!out_hap1.empty() || !out_hap2.empty() || !out_gfa_hap1.empty() || !out_gfa_hap2.empty() || (!h1_paths.empty() && (!out_gfa.empty() || !out_gfa_noseq.empty())));
+        // Stage E chooses between two haplotypes. Three or more were assigned in the string graph and stay as they are.
+        const bool infer_owners = !trio_was_active && asm_out.inferred_ploidy <= 2 &&
+            (!out_hap1.empty() || !out_hap2.empty() || !out_haps_dir.empty() ||
+             !out_gfa_hap1.empty() || !out_gfa_hap2.empty() ||
+             (!h1_paths.empty() && (!out_gfa.empty() || !out_gfa_noseq.empty())));
         carina::v10::origin::Terminals terminal_span;
         if (infer_owners) terminal_span = carina::v10::origin::terminals(asm_out, ovl_res, ec_store);
         ec_store.close_mapping();
@@ -816,6 +865,7 @@ static int run(int argc, char** argv) {
             int n_templates = 0;
         };
         std::vector<SubsetRef> h1_refs, h2_refs;
+        std::vector<std::vector<SubsetRef>> poly_refs;
         const size_t n_pri_out = asm_out.primary_contigs.size();
         size_t n_h1_out = asm_out.hap1_contigs.size();
         size_t n_h2_out = asm_out.hap2_contigs.size();
@@ -909,8 +959,12 @@ static int run(int argc, char** argv) {
                 }
                 std::vector<carina::v10::ContigRecord>().swap(vec);
             };
-            capture_refs(asm_out.hap1_contigs, h1_refs, !out_hap1.empty() || infer_owners, 1u);
-            capture_refs(asm_out.hap2_contigs, h2_refs, !out_hap2.empty() || infer_owners, 2u);
+            capture_refs(asm_out.hap1_contigs, h1_refs, !out_hap1.empty() || !out_gfa_hap1.empty() || infer_owners, 1u);
+            capture_refs(asm_out.hap2_contigs, h2_refs, !out_hap2.empty() || !out_gfa_hap2.empty() || infer_owners, 2u);
+            poly_refs.resize(asm_out.haplotypes.size());
+            for (size_t hi = 0; hi < asm_out.haplotypes.size(); ++hi) {
+                capture_refs(asm_out.haplotypes[hi], poly_refs[hi], !out_haps_dir.empty(), 0u);
+            }
             std::vector<std::pair<Hash128, size_t>>().swap(hmap);
             if (ref_misses > 0) {
                 std::cerr << "[ERROR] Internal contig-index mapping missed " << ref_misses << " subset contig(s).\n";
@@ -974,6 +1028,10 @@ static int run(int argc, char** argv) {
             const bool need_h2 = !out_hap2.empty() || !out_gfa_hap2.empty() || !out_gfa.empty() || !out_gfa_noseq.empty() || infer_owners;
             if (need_h1) materialize(h1_refs, asm_out.hap1_contigs);
             if (need_h2) materialize(h2_refs, asm_out.hap2_contigs);
+            if (!out_haps_dir.empty()) {
+                asm_out.haplotypes.resize(poly_refs.size());
+                for (size_t hi = 0; hi < poly_refs.size(); ++hi) materialize(poly_refs[hi], asm_out.haplotypes[hi]);
+            }
         }
         const auto instead = short_reads_instead(asm_out.all_contigs);
         raw_store.close_mapping();
@@ -1045,9 +1103,13 @@ static int run(int argc, char** argv) {
                     int8_t hp = forced_hap;
                     if (hp < 0) {
                         const size_t src = (c.source >= 0 && (size_t)c.source < in_h1.size()) ? (size_t)c.source : i;
-                        const bool a1 = src < in_h1.size() && in_h1[src] != 0u;
-                        const bool a2 = src < in_h2.size() && in_h2[src] != 0u;
-                        hp = (a1 && !a2) ? (int8_t)1 : (a2 && !a1) ? (int8_t)2 : (int8_t)0;
+                        if (asm_out.inferred_ploidy >= 3 && src < asm_out.all_contig_hap.size()) {
+                            hp = (int8_t)asm_out.all_contig_hap[src];
+                        } else {
+                            const bool a1 = src < in_h1.size() && in_h1[src] != 0u;
+                            const bool a2 = src < in_h2.size() && in_h2[src] != 0u;
+                            hp = (a1 && !a2) ? (int8_t)1 : (a2 && !a1) ? (int8_t)2 : (int8_t)0;
+                        }
                     }
                     const uint8_t cc = (uint8_t)std::clamp(c.dosage, 1, 3);
                     segs.push_back({c.name, c.seq, (float)std::max(0.0, c.mean_depth), cc, hp});
@@ -1081,10 +1143,23 @@ static int run(int argc, char** argv) {
         }
 
         // Write FASTA (plain or native .gz) and JSON telemetry with strict I/O error checks
+        const bool haps_dir_ok = out_haps_dir.empty() || prepare_haplotypes_dir(out_haps_dir); // before any FASTA, which may go there
         write_ok = carina::v10::write_fasta_records(out_fa, asm_out.all_contigs);
         if (write_ok && !out_primary.empty()) write_ok = carina::v10::write_fasta_records(out_primary, asm_out.primary_contigs);
         if (write_ok && !out_hap1.empty())    write_ok = carina::v10::write_fasta_records(out_hap1, asm_out.hap1_contigs);
         if (write_ok && !out_hap2.empty())    write_ok = carina::v10::write_fasta_records(out_hap2, asm_out.hap2_contigs);
+        write_ok = write_ok && haps_dir_ok;
+        if (write_ok && !out_haps_dir.empty()) {
+            const bool gz_out = out_fa.size() >= 3 && out_fa.substr(out_fa.size() - 3) == ".gz";
+            const std::string ext = gz_out ? ".fa.gz" : ".fa";
+            if (asm_out.inferred_ploidy == 2 && infer_owners) { // Stage E may have moved contigs
+                asm_out.haplotypes = {asm_out.hap1_contigs, asm_out.hap2_contigs};
+            }
+            for (size_t hi = 0; write_ok && hi < asm_out.haplotypes.size(); ++hi) {
+                const std::string hp_path = (std::filesystem::path(out_haps_dir) / ("hap" + std::to_string(hi + 1) + ext)).string();
+                write_ok = carina::v10::write_fasta_records(hp_path, asm_out.haplotypes[hi]);
+            }
+        }
         if (write_ok && !out_joins.empty())   write_ok = carina::v10::write_unphased_joins(out_joins, join_rows);
         if (!write_ok) {
             std::cerr << "[ERROR] Failed writing output assembly file(s)\n";
@@ -1105,6 +1180,7 @@ static int run(int argc, char** argv) {
             sfs << std::fixed << std::setprecision(5);
             sfs << "{\n"
                 << "  \"mode\": \"external_mem_sharded_wgs\",\n"
+                << "  \"inferred_ploidy\": " << asm_out.inferred_ploidy << ",\n"
                 << "  \"trio_mode\": \"" << (!trio_was_active ? "proband_only" : !has_raw_parents || (!paternal_fq.empty() && !maternal_fq.empty()) ? "full_trio" : maternal_fq.empty() ? "duo_paternal" : "duo_maternal") << "\",\n"
                 << "  \"pat_hapmers\": " << trio_pat_kmers << ",\n"
                 << "  \"mat_hapmers\": " << trio_mat_kmers << ",\n"

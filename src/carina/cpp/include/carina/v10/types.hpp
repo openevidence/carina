@@ -377,6 +377,9 @@ struct AssemblyOutput {
     std::vector<std::vector<PrimaryPiece>> primary_walks; // parallel to primary_contigs
     std::vector<ContigRecord> hap1_contigs;
     std::vector<ContigRecord> hap2_contigs;
+    int inferred_ploidy = 0; // data-driven ploidy (0=no contigs, 1=haploid, 2=diploid, 3=triploid, 4=tetraploid, 6=hexaploid, ...)
+    std::vector<std::vector<ContigRecord>> haplotypes; // P phased haplotype sets (hap1..hapP)
+    std::vector<uint8_t> all_contig_hap; // parallel to all_contigs: 1..P for unique 1n owner, 0 for shared/unphased
     std::vector<ContigLayout> all_layouts;
     std::vector<uint8_t> all_owner_confident; // parallel to all_contigs: 1 if dosage=1 owner cleared |score| >= thr
     std::vector<GfaSeg> gfa_segs;

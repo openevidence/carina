@@ -1810,6 +1810,41 @@ inline bool is_error_bubble_minor(double cov_major, double cov_minor, double err
     return std::log(3.0 * std::max(1.0, sites)) - cov_minor * std::log1p(1.0 / mean) >= 0.0;
 }
 
+// Exact left-truncated Poisson majority-survival threshold (0 tuning constants):
+// is_error_bubble_minor() truncates minor arms below k_cut = ceil(ln(3*sites) / ln(1 + 3/(cov_major*err_rate))).
+// Under X ~ Pois(lam) truncated to X >= k_cut, P(X >= k_cut) > 0.5 iff E[X | X >= k_cut] > mu_50(k_cut).
+// Below mu_50, strictly >50% of minor variant sites dropped out into shared major spacers, so unspanned spacer
+// chaining would emit a mis-phased chimeric duplicate of the major strain rather than the minor strain.
+inline double truncated_poisson_majority_mean(double cov_major, double err_rate, double sites) noexcept {
+    const double mean = std::max(1e-9, cov_major * std::max(1e-6, err_rate) / 3.0);
+    const double c_cut = std::log(3.0 * std::max(1.0, sites)) / std::log1p(1.0 / mean);
+    const int k_cut = std::max(2, static_cast<int>(std::ceil(c_cut)));
+    auto pois_tail = [](double lam, int m) noexcept -> double {
+        if (m <= 0) return 1.0;
+        if (lam <= 0.0) return 0.0;
+        // Summed from m away from the mode, until a term no longer counts: exp(-lam) alone is 0 beyond lam = 745.
+        auto pmf = [lam](int j) noexcept { return std::exp(j * std::log(lam) - lam - std::lgamma(j + 1.0)); };
+        double sum = 0.0;
+        if (m > static_cast<int>(lam)) {
+            double term = pmf(m);
+            for (int j = m; sum + term > sum; term *= lam / static_cast<double>(++j)) sum += term;
+            return std::min(1.0, sum);
+        }
+        double term = pmf(m - 1);
+        for (int j = m - 1; j >= 0 && sum + term > sum; term *= static_cast<double>(j--) / lam) sum += term;
+        return std::clamp(1.0 - sum, 0.0, 1.0);
+    };
+    double lo = 0.0, hi = static_cast<double>(k_cut) + 4.0;
+    for (int it = 0; it < 40; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (pois_tail(mid, k_cut) < 0.5) lo = mid; else hi = mid;
+    }
+    const double lam50 = 0.5 * (lo + hi);
+    const double p_k = std::max(1e-12, pois_tail(lam50, k_cut));
+    const double p_km1 = pois_tail(lam50, k_cut - 1);
+    return lam50 * (p_km1 / p_k);
+}
+
 // `reads_per_word`: how many reads there are over a place for each that has a whole word of k bases there.
 inline void simplify_dbg(BidirectedGraph& G, bool is_final_round, double err_rate, double reads_per_word) {
     if (G.unitigs.empty()) return;
@@ -2807,7 +2842,7 @@ struct StrainArms {
         return !(d_mode > 0.0) || (c * std::log(2.0) < d_mode);
     }
 };
-inline StrainArms find_strain_arms(const BidirectedGraph& G, double words_per_read, const std::vector<double>* exact_cov = nullptr, double span_ref = 0.0) {
+inline StrainArms find_strain_arms(const BidirectedGraph& G, double words_per_read, const std::vector<double>* exact_cov = nullptr, double span_ref = 0.0, double err_rate = 0.0) {
     const size_t D = 2 * G.n_unitigs(), ov = static_cast<size_t>(G.k - 1);
     auto cov_of = [&](uint32_t d) noexcept -> double {
         return exact_cov ? (*exact_cov)[d >> 1] : static_cast<double>(G.cov_dir(d));
@@ -2861,7 +2896,7 @@ inline StrainArms find_strain_arms(const BidirectedGraph& G, double words_per_re
     // Canonical unconstrained 1-parameter global folded-Binomial mixture BIC test over theta in (0, 1):
     // Strictly on SINGLE-COPY Kirchhoff bubbles (c_flank * log(2) < D_mode && (ca+cb) * log(2) < D_mode),
     // rejecting multi-copy repeat/rRNA diverged copies on single isolates (0 magic constants!).
-    struct BubObs { double ra, rb, pa, pb, ell0; };
+    struct BubObs { double ra, rb, pa, pb, ell0, ca, cb; };
     std::vector<BubObs> clean_bubs;
     for (uint32_t s = 0; s < D; ++s) {
         if (!arms.has(s) || s > (arms.at[s].sink ^ 1U)) continue;
@@ -2875,7 +2910,7 @@ inline StrainArms find_strain_arms(const BidirectedGraph& G, double words_per_re
         const double x0 = ra * std::log(p0) + rb * std::log(q0);
         const double y0 = ra * std::log(q0) + rb * std::log(p0);
         const double ell0 = std::max(x0, y0) + std::log1p(std::exp(-std::abs(x0 - y0)));
-        clean_bubs.push_back({ra, rb, pa, pb, ell0});
+        clean_bubs.push_back({ra, rb, pa, pb, ell0, ca, cb});
     }
     if (clean_bubs.size() >= 2u) {
         auto eval_ll = [&](double th) -> double {
@@ -2921,8 +2956,19 @@ inline StrainArms find_strain_arms(const BidirectedGraph& G, double words_per_re
         // single isolates with a handful of isolated sub-clone SNPs!
         const double eff_span = span_ref > 0.0 ? span_ref : static_cast<double>(2 * G.k);
         const double expected_linked = n_c * (-std::expm1(-n_c * eff_span / l_1x));
+        // Exact truncated-Poisson majority-survival check (0 tuning constants):
+        bool majority_survived = true;
+        if (err_rate > 0.0) {
+            const double rpw = (words_per_read + static_cast<double>(G.k - 1)) / std::max(1.0, words_per_read);
+            double sum_ca = 0.0, sum_cb = 0.0;
+            for (const auto& bo : clean_bubs) { sum_ca += bo.ca; sum_cb += bo.cb; }
+            const double mean_maj_reads = rpw * (sum_ca / n_c);
+            const double mean_min_reads = rpw * (sum_cb / n_c);
+            const double mu_50 = truncated_poisson_majority_mean(mean_maj_reads, err_rate, l_1x);
+            majority_survived = (mean_min_reads > mu_50);
+        }
         if (best_ll > bic_bar && ll_vs_err > bic_bar && 2u * n_favor > clean_bubs.size() &&
-            med_rb > 1.0 && best_th < 1.0 && expected_linked > std::log(20.0)) {
+            med_rb > 1.0 && best_th < 1.0 && expected_linked > std::log(20.0) && majority_survived) {
             arms.global_strain = true;
             arms.theta = best_th;
             // Exact 95% exponential quantile of inter-SNP spacing under observed single-copy bubble density
@@ -2972,8 +3018,8 @@ inline double mean_words_per_read(const ReadPool& pool, int k) {
 }
 // For the graph of the next, longer k: the lesser arms with all words that contain one of theirs of this k. A strain that is
 // read rarely does not show all of these in one read each, and would be broken there.
-inline std::vector<Unitig> strain_arms_for(const BidirectedGraph& G, int next_k, double words_per_read) {
-    const StrainArms arms = find_strain_arms(G, words_per_read);
+inline std::vector<Unitig> strain_arms_for(const BidirectedGraph& G, int next_k, double words_per_read, double err_rate = 0.0) {
+    const StrainArms arms = find_strain_arms(G, words_per_read, nullptr, 0.0, err_rate);
     std::vector<Unitig> out;
     const size_t ov = static_cast<size_t>(G.k - 1), more = static_cast<size_t>(next_k - G.k);
     auto chain_next = [&](uint32_t d) noexcept -> bool {
@@ -3037,9 +3083,10 @@ inline std::vector<std::string> part_strains(
     const std::vector<double>* exact_cov,
     const Seen& seen_together,
     const Contradicts& contradicts,
-    double span_ref = 0.0
+    double span_ref = 0.0,
+    double err_rate = 0.0
 ) {
-    const StrainArms arms = find_strain_arms(G, words_per_read, exact_cov, span_ref);
+    const StrainArms arms = find_strain_arms(G, words_per_read, exact_cov, span_ref, err_rate);
     std::vector<std::string> apart;
     std::vector<uint8_t> alive(G.n_unitigs(), 1);
     auto goes_on = [&](uint32_t d) {
@@ -3108,7 +3155,7 @@ inline std::vector<std::string> part_strains(
         }
         // Re-thread newly exposed 1-unitig bubbles cleanly
         {
-            const StrainArms arms2 = find_strain_arms(G, words_per_read, nullptr, span_ref);
+            const StrainArms arms2 = find_strain_arms(G, words_per_read, nullptr, span_ref, err_rate);
             if (arms2.n > 0u) {
                 std::vector<uint8_t> alive2(G.n_unitigs(), 1u);
                 auto goes2 = [&](uint32_t d) noexcept -> bool {
@@ -3189,7 +3236,8 @@ inline ContigResult resolve_repeats_expander(
     BidirectedGraph G,
     int n_threads,
     bool allow_linkage_collapse = true,
-    ReadPool* super_pool = nullptr)
+    ReadPool* super_pool = nullptr,
+    double err_rate = 0.0)
 {
     ContigResult res;
     res.n_unitigs_pre_pe = G.n_unitigs();
@@ -3433,9 +3481,9 @@ inline ContigResult resolve_repeats_expander(
             return false;
         };
         std::vector<std::string> strain = part_strains(G, static_cast<size_t>(std::max(200, k + 1)), eff_wpr, &kmer_cov,
-                                                       sr_or_pe_links, sr_or_pe_contra, static_cast<double>(span_lim));
+                                                       sr_or_pe_links, sr_or_pe_contra, static_cast<double>(span_lim), err_rate);
         if (collapse_unphasable_bubbles(G, span_lim) > 0 || !strain.empty()) {
-            res = resolve_repeats_expander(pool, std::move(G), n_threads, false, super_pool);
+            res = resolve_repeats_expander(pool, std::move(G), n_threads, false, super_pool, err_rate);
             if (!strain.empty() && !res.contigs.empty() && k >= 31) {
                 // Exact 100% canonical 31-mer subset dedup (zero heuristic thresholds!)
                 constexpr size_t kd = 31u;
@@ -5149,13 +5197,13 @@ inline int assemble_short_multik(
         prev_unitigs = G.unitigs;
         prev_k = k;
         rare_arms.clear();
-        if (!is_final) rare_arms = detail::strain_arms_for(G, sp.k_ladder[ri + 1], words);
+        if (!is_final) rare_arms = detail::strain_arms_for(G, sp.k_ladder[ri + 1], words, sp.est_err_rate);
     }
     clean_spans = detail::ReadCleanSpans{};
     std::vector<detail::Unitig>().swap(prev_unitigs);
     carina::trim_heap();
 
-    detail::ContigResult res = detail::resolve_repeats_expander(pool, G, n_threads, true, use_dbg_pool ? &dbg_pool : nullptr);
+    detail::ContigResult res = detail::resolve_repeats_expander(pool, G, n_threads, true, use_dbg_pool ? &dbg_pool : nullptr, sp.est_err_rate);
     uint64_t tot_len = 0;
     for (const auto& s : res.contigs) tot_len += s.size();
     uint64_t n50 = detail::calc_n50(res.contigs);

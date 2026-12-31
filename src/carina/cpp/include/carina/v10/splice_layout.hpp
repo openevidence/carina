@@ -319,13 +319,15 @@ inline size_t extract_hpc_minimizers_sorted(
     const std::string& seq,
     int k,
     int w,
-    std::vector<uint64_t>& out_keys
+    std::vector<uint64_t>& out_keys,
+    std::vector<std::pair<uint64_t, uint32_t>>* out_pos = nullptr
 ) {
     out_keys.clear();
+    if (out_pos) out_pos->clear();
     if (k <= 0 || k > 31 || w <= 0 || seq.empty()) return 0;
     const uint64_t mask = (1ULL << (2 * k)) - 1ULL;
     const int shift = 2 * (k - 1);
-    struct DqEntry { uint64_t h; size_t kidx; };
+    struct DqEntry { uint64_t h; size_t kidx; uint32_t raw_pos; };
     std::vector<DqEntry> dq;
     dq.reserve((size_t)w + 4);
     size_t dq_head = 0;
@@ -361,12 +363,13 @@ inline size_t extract_hpc_minimizers_sorted(
         if (++run_l < k) continue;
         const uint64_t h = carina::splitmix64(std::min(xf, xr));
         while (dq.size() > dq_head && dq.back().h >= h) dq.pop_back();
-        dq.push_back({h, kidx});
+        dq.push_back({h, kidx, (uint32_t)raw_i});
         while (dq.size() > dq_head && dq[dq_head].kidx + (size_t)w <= kidx) ++dq_head;
         if (kidx + 1 >= (size_t)w) {
             const auto& m = dq[dq_head];
             if (m.kidx != last_pos || m.h != last_emit) {
                 out_keys.push_back(m.h);
+                if (out_pos) out_pos->push_back({m.h, m.raw_pos});
                 last_pos = m.kidx;
                 last_emit = m.h;
             }

@@ -42,6 +42,9 @@ class AssemblyResult:
     gfa_hap1_path: Path | None = None
     gfa_hap2_path: Path | None = None
     checkpoint_dir: Path | None = None
+    haplotypes_dir: Path | None = None
+    inferred_ploidy: int = 0
+    haplotype_paths: tuple[Path, ...] = ()
 
 
 def _pkg_dir() -> Path:
@@ -209,6 +212,7 @@ class CarinaAssembler:
         out_gfa_hap2: str | os.PathLike[str] | None = None,
         out_stats: str | os.PathLike[str] | None = None,
         out_unphased_joins: str | os.PathLike[str] | None = None,
+        haplotypes_dir: str | os.PathLike[str] | None = None,
         quiet: bool = False,
     ) -> AssemblyResult:
         """Assemble raw FASTQ/FASTA/uBAM reads into phased contigs."""
@@ -266,6 +270,9 @@ class CarinaAssembler:
         ckpt_p = Path(checkpoint_dir) if checkpoint_dir is not None else None
         if ckpt_p is not None:
             ckpt_p.mkdir(parents=True, exist_ok=True)
+        hdir_p = Path(haplotypes_dir) if haplotypes_dir is not None else None
+        if hdir_p is not None:
+            hdir_p.mkdir(parents=True, exist_ok=True)
         joins_p = Path(out_unphased_joins) if out_unphased_joins is not None else None
         if joins_p is not None:
             joins_p.parent.mkdir(parents=True, exist_ok=True)
@@ -317,6 +324,8 @@ class CarinaAssembler:
             cmd += ["--external-mem"]
         if ckpt_p is not None:
             cmd += ["--checkpoint-dir", str(ckpt_p)]
+        if hdir_p is not None:
+            cmd += ["--haplotypes-dir", str(hdir_p)]
         if gfa_p is not None:
             cmd += ["--gfa", str(gfa_p)]
         if gfa_ns_p is not None:
@@ -396,6 +405,12 @@ class CarinaAssembler:
             gfa_hap1_path=gfa_h1_p,
             gfa_hap2_path=gfa_h2_p,
             checkpoint_dir=ckpt_p,
+            haplotypes_dir=hdir_p,
+            inferred_ploidy=int(stats.get("inferred_ploidy", 0)),
+            haplotype_paths=tuple(
+                hdir_p / f"hap{i}{'.fa.gz' if str(out_fa).endswith('.gz') else '.fa'}"
+                for i in range(1, int(stats.get("inferred_ploidy", 0)) + 1)
+            ) if hdir_p is not None else (),
             trio_mode=("full_trio" if stats.get("trio_mode") is True else ("proband_only" if stats.get("trio_mode") is False else str(stats.get("trio_mode", "full_trio" if hap1_yak is not None else "proband_only")))),
         )
 
@@ -424,6 +439,7 @@ def assemble(
     out_gfa_hap2: str | os.PathLike[str] | None = None,
     out_stats: str | os.PathLike[str] | None = None,
     out_unphased_joins: str | os.PathLike[str] | None = None,
+    haplotypes_dir: str | os.PathLike[str] | None = None,
     quiet: bool = False,
     threads: int | None = None,
 ) -> AssemblyResult:
@@ -451,5 +467,6 @@ def assemble(
         out_gfa_hap2=out_gfa_hap2,
         out_stats=out_stats,
         out_unphased_joins=out_unphased_joins,
+        haplotypes_dir=haplotypes_dir,
         quiet=quiet,
     )

@@ -2,6 +2,20 @@
 
 All notable changes to CARINA. Numbers come from the verified paired benchmarks of each release.
 
+## [1.6.0] - 2026-12-30
+
+### Added
+- **Automatic polyploid phased assembly (`3n` / `4n` / `6n`, `P = 1..16`):** Single-pass span-verified (`>= 50%` shorter contig) continuous length-fraction allelic clique ploidy inference (`inferred_ploidy` in `stats.json`), deterministic damped log-space `P`-state Potts belief propagation (`run_deterministic_potts_bp`, reducing identically to `Z2` Ising for `P <= 2`), dosage-aware K-way haplotype assignment (`1n`, `2:2`, `3:1`, `P*n` homozygous blocks; verified `32/32` exact ploidy inference across 30 simulated + 2 real genomes and `92/95` simulated haplotypes `>= 95%` complete, with 3 haplotypes missing part of a shared block retained in `all.fa`), `--haplotypes-dir <dir>` (`hap1..hapP.fa[.gz]`), and per-haplotype GFA `hp:i:1..P` tags (`tests/test_polyploid_phasing.py`). Parental markers and the global Hi-C phasing step choose between two haplotypes and apply to diploid (`2n`) assemblies; `3n` and above are phased from long-read overlaps.
+- **Exact truncated-Poisson majority-survival law for short-read strain mixtures (`carina_short_multik.hpp`):** Inverts `E[Pois(lambda) | X >= k_cut] > mu_50(k_cut)` directly from `is_error_bubble_minor()` (zero magic constants), cutting total extra main-strain sequence across all contigs by `81%–97%` at ultra-shallow `2x`/`3x`/`5x` depths (`762 -> 22 kb`, `847 -> 45 kb`, `945 -> 175 kb` means of 3 mixtures; `718–941 kb -> 0–2.5 kb` counting only `> 2 kb` matches, with short fragmented contigs rising from `26–41` to `169–1,187` and the faint strain still mostly unrecovered), while leaving all 6 mixtures at `8x..50x` unchanged (`91.6%–99.2%` alignment coverage across 3 seeds; `81%`/`92%`/`98%` unique variants at `8x`/`10x`/`15x`) alongside real *V. cholerae* / *P. aeruginosa* paired-end assemblies (`test_ultra_shallow_second_strain_no_misphased_duplicates`).
+- **One set of haplotypes in every output (`main.cpp`, `assembler.py`):** `--haplotypes-dir`, `--hap1`/`--hap2` and `--gfa-hap1`/`--gfa-hap2` hold the same haplotypes of a diploid or polyploid genome whichever of them are asked for, diploid Hi-C phasing included. The directory is cleared of `hap<number>.fa[.gz]` files of an earlier run, one that cannot be written ends the run with exit code 2 even where there are no contigs, and `inferred_ploidy` is then `0`.
+
+### Performance
+- Four bit-exact algorithmic/SIMD optimizations across `ReadChoice` (exact `changes()` resync, direct 2-bit `observe_packed_2bit`, 16-entry prefetch ring, 3-bit register-blocked L3 Bloom), `ReadSupport` (AVX2 4-lane direct 2-bit SplitMix64), `ReadConsensus` (`256 KiB` `circ_bloom`), and `CopyFlow::prices()` (OpenMP parallel pricing):
+  - *D. melanogaster* F1 HiFi: `601.4 -> 554.0 s` (`-47.4 s`, `7.519 GiB`, bit-exact `QV 55.332`).
+  - Human HG002 chr20 ONT (same-container paired): `713.3 -> 688.2 s` (`-25.1 s`, `7.094 -> 6.973 GiB`, `-124 MiB` (`-0.121 GiB`) RAM, bit-exact `27.83 Mb` primary N50 & `QV 25.26`).
+  - *C. elegans* HiFi: `310.8 -> 292.0 s` (`-18.8 s`, `3.823 GiB`, bit-exact `QV 60.776`).
+  - Human HG002 chr20 Real-Parent Trio (warm-cache alternating `ABAB`: `v1.5.0 -> v1.6.0 -> v1.5.0 -> v1.6.0` = `178.0 / 146.0 / 151.6 / 153.4 s`, mean `164.8 -> 149.7 s`, `-15.1 s`, bit-exact `h1/h2` N50 & `W/H`).
+
 ## v1.5.0 (2026-12-29)
 
 ### Added

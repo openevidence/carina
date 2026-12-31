@@ -345,6 +345,18 @@ public:
         return true;
     }
 
+    const uint8_t* raw_2bit_ptr(uint32_t rid, std::vector<uint8_t>& scratch) const {
+        const auto& rm = meta[rid];
+        const size_t nbytes = ((size_t)rm.len + 3u) >> 2;
+        if (nbytes == 0u) return nullptr;
+        if (mmap_ptr_) [[likely]] return mmap_ptr_ + rm.byte_off;
+        scratch.resize(nbytes + 2u);
+        if (!pread_exact(fd_, rm.byte_off, scratch.data(), nbytes))
+            throw std::runtime_error("Failed pread in raw_2bit_ptr()");
+        scratch[nbytes] = 0u; scratch[nbytes + 1u] = 0u;
+        return scratch.data();
+    }
+
     void decode_seq(uint32_t rid, std::string& out) const {
         const auto& rm = meta[rid];
         uint32_t len = rm.len;

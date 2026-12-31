@@ -77,30 +77,75 @@ inline void words(std::string_view s, Visit visit) {
 template<class Visit>
 inline void changes(std::string_view a, std::string_view b, Visit visit) {
     constexpr size_t k = word_length;
+    bool first_step = true;
     while (std::min(a.size(), b.size()) >= k) {
         size_t common = 0;
         const size_t n = std::min(a.size(), b.size());
-        while (common + sizeof(uint64_t) <= n &&
-               std::memcmp(a.data() + common, b.data() + common, sizeof(uint64_t)) == 0)
-            common += sizeof(uint64_t);
+        while (common + 8 <= n) {
+            uint64_t wa, wb;
+            std::memcpy(&wa, a.data() + common, 8);
+            std::memcpy(&wb, b.data() + common, 8);
+            if (wa != wb) break;
+            common += 8;
+        }
         while (common < n && a[common] == b[common]) ++common;
         if (common >= k) {
             a.remove_prefix(common - (k - 1));
             b.remove_prefix(common - (k - 1));
             if (common == n) break;
         }
-        const size_t sa = std::min(k, a.size() - (k - 1));
+        size_t sa = std::min(k, a.size() - (k - 1));
         size_t sb = std::min(k, b.size() - (k - 1));
+        bool synced = false;
         if (a.size() >= 2 * k) {
             const char* const ak = a.data() + k;
             const size_t bsz = b.size();
-            if (bsz >= 2 * k && std::memcmp(b.data() + k, ak, k) == 0) sb = k;
-            else if (bsz >= 2 * k - 1 && std::memcmp(b.data() + k - 1, ak, k) == 0) sb = k - 1;
-            else if (bsz >= 2 * k + 1 && std::memcmp(b.data() + k + 1, ak, k) == 0) sb = k + 1;
+            if (bsz >= 2 * k && std::memcmp(b.data() + k, ak, k) == 0) { sb = k; synced = true; }
+            else if (bsz >= 2 * k - 1 && std::memcmp(b.data() + k - 1, ak, k) == 0) { sb = k - 1; synced = true; }
+            else if (bsz >= 2 * k + 1 && std::memcmp(b.data() + k + 1, ak, k) == 0) { sb = k + 1; synced = true; }
             else {
                 const auto match = b.substr(0, 3 * k).find(std::string_view(ak, k));
-                if (match != std::string_view::npos) sb = match;
+                if (match != std::string_view::npos) { sb = match; synced = true; }
             }
+        }
+        const bool is_first = first_step;
+        first_step = false;
+        if (!synced) {
+            const size_t max_win = is_first ? 4096u : 384u;
+            static constexpr size_t kOffs[] = {0u, 8u, 16u, 24u, 31u, 62u, 93u, 124u};
+            const size_t n_offs = is_first ? 8u : 6u;
+            for (size_t oi = 0; oi < n_offs; ++oi) {
+                const size_t off = kOffs[oi];
+                if (off + k > b.size()) break;
+                const size_t a_lim = std::min<size_t>(a.size(), max_win);
+                const size_t a_from = (off == 0u) ? 1u : 0u;
+                if (a_from + k > a_lim) continue;
+                const auto rel = a.substr(a_from, a_lim - a_from).find(b.substr(off, k));
+                if (rel != std::string_view::npos) {
+                    const size_t ma = a_from + rel;
+                    if (ma > 0) { visit(a.substr(0, ma + k - 1), -1); a.remove_prefix(ma); }
+                    if (off > 0) { visit(b.substr(0, off + k - 1), 1); b.remove_prefix(off); }
+                    synced = true;
+                    break;
+                }
+            }
+            if (synced) continue;
+            for (size_t oi = 0; oi < n_offs; ++oi) {
+                const size_t off = kOffs[oi];
+                if (off + k > a.size()) break;
+                const size_t b_lim = std::min<size_t>(b.size(), max_win);
+                const size_t b_from = (off == 0u) ? 1u : 0u;
+                if (b_from + k > b_lim) continue;
+                const auto rel = b.substr(b_from, b_lim - b_from).find(a.substr(off, k));
+                if (rel != std::string_view::npos) {
+                    const size_t mb = b_from + rel;
+                    if (off > 0) { visit(a.substr(0, off + k - 1), -1); a.remove_prefix(off); }
+                    if (mb > 0) { visit(b.substr(0, mb + k - 1), 1); b.remove_prefix(mb); }
+                    synced = true;
+                    break;
+                }
+            }
+            if (synced) continue;
         }
         visit(a.substr(0, sa + k - 1), -1);
         if (sb) visit(b.substr(0, sb + k - 1), 1);
@@ -198,18 +243,21 @@ struct Index {
     };
     std::array<Bin, shards> bins;
 
-    static constexpr size_t kBfWords = size_t{1} << 20; // 8 MiB min (2-bit register-blocked L3 filter, grows dynamically to 1 GiB)
+    static constexpr size_t kBfWords = size_t{1} << 20; // 8 MiB min (3-bit register-blocked L3 filter, grows dynamically to 1 GiB)
     static constexpr size_t kMaxBfWords = size_t{1} << 27; // 1 GiB max (un-saturated on 3.1-Gb WGS tiles)
     std::vector<uint64_t> changed_bf;
     size_t bf_mask = 0;
 
-    // Branchless ACGT (`decode_seq` output: strictly 'A','C','G','T', zero Ns) + AVX2 4-lane SplitMix64 (`0` diff in carina_ext_store.hpp)!
-    void observe_acgt_avx2(std::string_view sv, uint64_t id) {
-        const uint32_t len = (uint32_t)sv.size();
-        const uint8_t* dna = (const uint8_t*)sv.data();
-        if (!dna || len < word_length) return;
+    static inline uint64_t bf_mask3(uint64_t h) noexcept {
+        return (1ULL << (h & 63u)) | (1ULL << ((h >> 6) & 63u)) | (1ULL << ((h >> 12) & 63u));
+    }
+
+    // Direct 2-bit packed DNA scan with 16-ahead software prefetch ring on `changed_bf` + 64-ahead on `bins` (0 FN, 0 ASCII decode!)
+    void observe_packed_2bit(const uint8_t* p, uint32_t len, uint64_t id) {
+        if (!p || len < word_length) return;
         std::array<uint64_t, 64> queue;
-        size_t used = 0;
+        std::array<uint64_t, 16> bf_ring;
+        size_t used = 0, bf_fill = 0, bf_pos = 0;
         auto flush = [&] {
             for (size_t j = 0; j < used; ++j) {
                 const uint64_t h = queue[j];
@@ -219,10 +267,10 @@ struct Index {
         };
         const uint64_t* const bf = changed_bf.empty() ? nullptr : changed_bf.data();
         const size_t bmask = bf_mask;
-        auto push_hash = [&](uint64_t h) {
+        auto check_bf_and_push = [&](uint64_t h) {
             if (bf) {
-                const uint64_t m2 = (1ULL << ((h >> 18) & 63u)) | (1ULL << ((h >> 12) & 63u));
-                if ((bf[(h >> 24) & bmask] & m2) != m2) return;
+                const uint64_t m3 = bf_mask3(h);
+                if ((bf[(h >> 24) & bmask] & m3) != m3) return;
             }
             const auto& v = bins[shard(h)];
             if (v.groups.empty()) return;
@@ -232,23 +280,39 @@ struct Index {
             queue[used++] = h;
             if (used == queue.size()) flush();
         };
+        auto push_hash = [&](uint64_t h) {
+            if (!bf) { check_bf_and_push(h); return; }
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(&bf[(h >> 24) & bmask]);
+#endif
+            if (bf_fill < bf_ring.size()) {
+                bf_ring[bf_fill++] = h;
+            } else {
+                const uint64_t old_h = bf_ring[bf_pos];
+                bf_ring[bf_pos] = h;
+                bf_pos = (bf_pos + 1u) & 15u;
+                check_bf_and_push(old_h);
+            }
+        };
         constexpr uint64_t kmask = (uint64_t{1} << (2 * word_length)) - 1;
         constexpr unsigned top = 2 * (word_length - 1);
+        auto get2 = [&](uint32_t pos) noexcept -> uint64_t {
+            return (uint64_t)((p[pos >> 2] >> ((pos & 3u) << 1)) & 3u);
+        };
         uint64_t f = 0, r = 0;
         uint32_t i = 0;
-        auto acgt2 = [](uint8_t b) noexcept -> uint64_t { return (uint64_t)(((b >> 1) ^ (b >> 2)) & 3u); };
         for (; i < word_length - 1; ++i) {
-            const uint64_t c = acgt2(dna[i]);
+            const uint64_t c = get2(i);
             f = ((f << 2) | c) & kmask;
             r = (r >> 2) | ((3ULL - c) << top);
         }
 #if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__))
         using V4 = uint64_t __attribute__((vector_size(32)));
-        for (; i + 4u <= len; i += 4u) {
-            const uint64_t c0 = acgt2(dna[i]);
-            const uint64_t c1 = acgt2(dna[i + 1u]);
-            const uint64_t c2 = acgt2(dna[i + 2u]);
-            const uint64_t c3 = acgt2(dna[i + 3u]);
+        for (; i + 8u <= len; i += 4u) {
+            uint16_t w16 = 0;
+            std::memcpy(&w16, p + (i >> 2), 2);
+            w16 >>= ((i & 3u) << 1);
+            const uint64_t c0 = w16 & 3u, c1 = (w16 >> 2) & 3u, c2 = (w16 >> 4) & 3u, c3 = (w16 >> 6) & 3u;
             const uint64_t f0 = ((f << 2) | c0) & kmask;
             const uint64_t r0 = (r >> 2) | ((3ULL - c0) << top);
             const uint64_t f1 = ((f0 << 2) | c1) & kmask;
@@ -272,10 +336,13 @@ struct Index {
         }
 #endif
         for (; i < len; ++i) {
-            const uint64_t c = acgt2(dna[i]);
+            const uint64_t c = get2(i);
             f = ((f << 2) | c) & kmask;
             r = (r >> 2) | ((3ULL - c) << top);
             push_hash(detail::mix64_pol(f < r ? f : r));
+        }
+        if (bf) {
+            for (size_t k = 0; k < bf_fill; ++k) check_bf_and_push(bf_ring[(bf_pos + k) & 15u]);
         }
         flush();
     }
@@ -503,17 +570,17 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
             for (size_t g = 0; g + 1 < b.groups.size(); ++g) {
                 for (size_t i = b.groups[g].start; i < b.groups[g + 1].start; ++i) {
                     const uint64_t full_h = (uint64_t(s) << Index::width) | (uint64_t(g) << b.shift) | (b.keys[i] & b.mask);
-                    __atomic_fetch_or(&index.changed_bf[(full_h >> 24) & index.bf_mask], (1ULL << ((full_h >> 18) & 63u)) | (1ULL << ((full_h >> 12) & 63u)), __ATOMIC_RELAXED);
+                    __atomic_fetch_or(&index.changed_bf[(full_h >> 24) & index.bf_mask], Index::bf_mask3(full_h), __ATOMIC_RELAXED);
                 }
             }
         }
         #pragma omp parallel num_threads(threads)
         {
-            std::string raw_s;
+            std::vector<uint8_t> raw_2b;
             #pragma omp for schedule(dynamic)
             for (size_t p = 0; p < raw_pages.size(); ++p) for (uint32_t r : raw_pages[p]) {
-                raw.decode_seq(r, raw_s);
-                index.observe_acgt_avx2(raw_s, uint64_t(r) + 1);
+                const uint8_t* ptr = raw.raw_2bit_ptr(r, raw_2b);
+                index.observe_packed_2bit(ptr, raw.meta[r].len, uint64_t(r) + 1);
             }
         }
         #pragma omp parallel for num_threads(threads) schedule(dynamic)

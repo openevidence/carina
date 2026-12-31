@@ -351,4 +351,188 @@ inline double weighted_median(std::vector<std::pair<double, double>>& items, dou
     return items.back().first;
 }
 
+
+inline constexpr int kPottsMaxIters = 192;           // rounds of messages, if they do not settle before
+inline constexpr double kPottsSettled = 1e-6;        // largest change of a message, in nats, once they have
+inline constexpr double kPottsCouplingNats = 12.0;   // most that one coupling can say
+inline constexpr double kPottsFieldNats = 1e-6;      // smallest outside evidence that fixes which state is which
+
+// Deterministic damped synchronous P-state Potts Belief Propagation for polyploid (P >= 2)
+// haplotype partitioning. Generalizes Z2 Ising BP (P == 2) to arbitrary ploidy P:
+//   - Repulsive couplings `j_rep` (allelic sisters): factor exp(-w * I[s_u == s_v]) pushes alleles apart.
+//   - Attractive couplings `j_att` (Hi-C / UL / cis links): factor exp(+w * I[s_u == s_v]) pulls cis contigs together.
+//   - Connected components without external parental fields break gauge symmetry deterministically by pinning
+//     the maximal canonically ordered mutually-repulsive allelic clique {u_0, ..., u_{r-1}} (r <= P) to states 0..r-1.
+// Returns beliefs[u][s] in log-probability space (normalized so max_s beliefs[u][s] == 0.0).
+inline std::vector<std::vector<double>> run_deterministic_potts_bp(
+    int32_t nu,
+    int P,
+    const std::vector<uint8_t>& active,
+    const std::vector<std::vector<double>>& ext_fields,
+    const CouplingTable& j_rep,
+    const CouplingTable& j_att,
+    const std::vector<int32_t>* canon_order = nullptr,
+    int max_iters = kPottsMaxIters
+) {
+    const int nP = std::max(2, P);
+    std::vector<std::vector<double>> beliefs((size_t)nu, std::vector<double>((size_t)nP, 0.0));
+    if (nu <= 0) return beliefs;
+
+    struct DirEdge { int32_t to; double w; bool repulsive; int32_t rev; };
+    std::vector<std::vector<DirEdge>> adj((size_t)nu);
+    auto add_table = [&](const CouplingTable& tbl, bool rep) {
+        for (const auto& e : tbl.entries) {
+            if (e.u < 0 || e.v < 0 || e.u >= nu || e.v >= nu || e.u == e.v) continue;
+            if (!active[(size_t)e.u] || !active[(size_t)e.v]) continue;
+            const double w = std::abs(e.weight);
+            if (!(w > 0.0)) continue;
+            const int32_t ra = (int32_t)adj[(size_t)e.v].size();
+            const int32_t rb = (int32_t)adj[(size_t)e.u].size();
+            adj[(size_t)e.u].push_back({e.v, smooth_saturate(w, kPottsCouplingNats), rep, ra});
+            adj[(size_t)e.v].push_back({e.u, smooth_saturate(w, kPottsCouplingNats), rep, rb});
+        }
+    };
+    add_table(j_rep, true);
+    add_table(j_att, false);
+
+    // Build canonical node ordering (100% deterministic across threads and 50%-RC).
+    std::vector<int32_t> order;
+    order.reserve((size_t)nu);
+    std::vector<uint8_t> seen((size_t)nu, 0u);
+    if (canon_order) {
+        for (int32_t u : *canon_order) {
+            if (u >= 0 && u < nu && active[(size_t)u] && !seen[(size_t)u]) {
+                order.push_back(u);
+                seen[(size_t)u] = 1u;
+            }
+        }
+    }
+    for (int32_t u = 0; u < nu; ++u) {
+        if (active[(size_t)u] && !seen[(size_t)u]) {
+            order.push_back(u);
+            seen[(size_t)u] = 1u;
+        }
+    }
+    std::vector<int32_t> rank_of((size_t)nu, nu);
+    for (size_t i = 0; i < order.size(); ++i) rank_of[(size_t)order[i]] = (int32_t)i;
+
+    // Local effective fields initialized from external evidence + deterministic clique gauge pinning.
+    std::vector<std::vector<double>> h((size_t)nu, std::vector<double>((size_t)nP, 0.0));
+    for (int32_t u : order) {
+        if ((size_t)u < ext_fields.size() && (int)ext_fields[(size_t)u].size() == nP) {
+            h[(size_t)u] = ext_fields[(size_t)u];
+        }
+    }
+
+    // Connected components via BFS in canonical order; pin unrooted components on their first maximal repulsive clique.
+    std::vector<int32_t> comp((size_t)nu, -1);
+    std::vector<int32_t> q;
+    int32_t n_comp = 0;
+    for (int32_t root : order) {
+        if (comp[(size_t)root] >= 0) continue;
+        q.clear();
+        q.push_back(root);
+        comp[(size_t)root] = n_comp;
+        bool has_ext = false;
+        for (size_t qi = 0; qi < q.size(); ++qi) {
+            const int32_t u = q[qi];
+            for (int s = 0; s < nP; ++s) if (std::abs(h[(size_t)u][(size_t)s]) > kPottsFieldNats) has_ext = true;
+            for (const auto& ed : adj[(size_t)u]) {
+                if (comp[(size_t)ed.to] < 0) {
+                    comp[(size_t)ed.to] = n_comp;
+                    q.push_back(ed.to);
+                }
+            }
+        }
+        ++n_comp;
+        if (!has_ext) {
+            std::sort(q.begin(), q.end(), [&](int32_t a, int32_t b) { return rank_of[(size_t)a] < rank_of[(size_t)b]; });
+            // Greedily build a mutually-repulsive clique starting at the canonically largest node in the component.
+            std::vector<int32_t> clique;
+            clique.push_back(q[0]);
+            for (size_t i = 1; i < q.size() && (int)clique.size() < nP; ++i) {
+                const int32_t cand = q[i];
+                bool rep_all = true;
+                for (int32_t member : clique) {
+                    bool found_rep = false;
+                    for (const auto& ed : adj[(size_t)cand]) {
+                        if (ed.to == member && ed.repulsive) { found_rep = true; break; }
+                    }
+                    if (!found_rep) { rep_all = false; break; }
+                }
+                if (rep_all) clique.push_back(cand);
+            }
+            constexpr double kGaugePin = 10.0;
+            for (size_t j = 0; j < clique.size(); ++j) {
+                h[(size_t)clique[j]][j] += kGaugePin;
+            }
+        }
+    }
+
+    // Message arrays: msg[u][ei][s] = log-message from u -> adj[u][ei].to for target state s.
+    std::vector<std::vector<std::vector<double>>> msg((size_t)nu), next_msg((size_t)nu);
+    for (int32_t u : order) {
+        msg[(size_t)u].assign(adj[(size_t)u].size(), std::vector<double>((size_t)nP, 0.0));
+        next_msg[(size_t)u].assign(adj[(size_t)u].size(), std::vector<double>((size_t)nP, 0.0));
+    }
+
+    std::vector<double> cav((size_t)nP, 0.0), out_m((size_t)nP, 0.0);
+    constexpr double kDamp = 0.5;
+    for (int it = 0; it < max_iters; ++it) {
+        double max_diff = 0.0;
+        for (int32_t u : order) {
+            const auto& nbrs = adj[(size_t)u];
+            if (nbrs.empty()) continue;
+            // Compute total incoming log-belief at u first.
+            std::vector<double> tot = h[(size_t)u];
+            for (const auto& ed : nbrs) {
+                const auto& in_m = msg[(size_t)ed.to][(size_t)ed.rev];
+                for (int s = 0; s < nP; ++s) tot[(size_t)s] += in_m[(size_t)s];
+            }
+            for (size_t ei = 0; ei < nbrs.size(); ++ei) {
+                const auto& ed = nbrs[ei];
+                const auto& in_m = msg[(size_t)ed.to][(size_t)ed.rev];
+                double mx_cav = -1e300;
+                for (int s = 0; s < nP; ++s) {
+                    cav[(size_t)s] = tot[(size_t)s] - in_m[(size_t)s];
+                    if (cav[(size_t)s] > mx_cav) mx_cav = cav[(size_t)s];
+                }
+                // Exact log-sum-exp Potts message: m_{u->v}(t) = log sum_s exp(cav[s] + sign * w * I[s == t]).
+                // Letting Z = sum_s exp(cav[s] - mx_cav), for state t:
+                //   exp(m(t)) proportional to Z + (exp(sign * w) - 1) * exp(cav[t] - mx_cav).
+                double Z = 0.0;
+                for (int s = 0; s < nP; ++s) Z += std::exp(cav[(size_t)s] - mx_cav);
+                const double factor = ed.repulsive ? (std::exp(-ed.w) - 1.0) : (std::exp(ed.w) - 1.0);
+                double mx_out = -1e300;
+                for (int t = 0; t < nP; ++t) {
+                    const double val = std::max(1e-300, Z + factor * std::exp(cav[(size_t)t] - mx_cav));
+                    out_m[(size_t)t] = std::log(val);
+                    if (out_m[(size_t)t] > mx_out) mx_out = out_m[(size_t)t];
+                }
+                for (int t = 0; t < nP; ++t) {
+                    const double norm_m = out_m[(size_t)t] - mx_out;
+                    const double prev = msg[(size_t)u][ei][(size_t)t];
+                    const double upd = kDamp * norm_m + (1.0 - kDamp) * prev;
+                    next_msg[(size_t)u][ei][(size_t)t] = upd;
+                    max_diff = std::max(max_diff, std::abs(upd - prev));
+                }
+            }
+        }
+        msg.swap(next_msg);
+        if (max_diff < kPottsSettled) break;
+    }
+
+    for (int32_t u : order) {
+        double mx = -1e300;
+        for (int s = 0; s < nP; ++s) {
+            double v = h[(size_t)u][(size_t)s];
+            for (const auto& ed : adj[(size_t)u]) v += msg[(size_t)ed.to][(size_t)ed.rev][(size_t)s];
+            beliefs[(size_t)u][(size_t)s] = v;
+            if (v > mx) mx = v;
+        }
+        for (int s = 0; s < nP; ++s) beliefs[(size_t)u][(size_t)s] -= mx;
+    }
+    return beliefs;
+}
+
 } // namespace carina::v10

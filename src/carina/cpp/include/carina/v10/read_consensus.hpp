@@ -470,6 +470,24 @@ inline ReadConsensusStats settle_once(
     }
 
     const bool collect_circ = (circ_ctg_flag != nullptr && circ_readers_out != nullptr);
+    static constexpr size_t kCircBloomWords = 1u << 15; // 256 KiB L2-resident filter (0 FN)
+    static constexpr uint64_t kCircBloomMask = (uint64_t)(kCircBloomWords - 1u);
+    std::vector<uint64_t> circ_bloom;
+    if (collect_circ) {
+        circ_bloom.assign(kCircBloomWords, 0ULL);
+        for (int s = 0; s < HpcIndex::N_SHARDS; ++s) {
+            for (const auto& ke : idx.shard_keys[s]) {
+                bool any_c = false;
+                for (uint32_t j = 0; j < ke.len; ++j) {
+                    if ((*circ_ctg_flag)[HpcIndex::unpack_rid(idx.postings[(size_t)(ke.beg + j)])]) { any_c = true; break; }
+                }
+                if (any_c) {
+                    const uint64_t h = mix_key128(ke.key);
+                    circ_bloom[(h >> 6) & kCircBloomMask] |= (1ULL << (h & 63u));
+                }
+            }
+        }
+    }
     const carina_ext::ReadWindows pages(raw_store, 64, (readers.size() == raw_store.size()) ? nullptr : &readers);
     struct Near { uint32_t rid, beg, end; }; // a read and the places [beg, end) under one of its placements
     std::vector<std::vector<Near>> tl_near((size_t)std::max(1, n_threads));
@@ -507,7 +525,9 @@ inline ReadConsensusStats settle_once(
             if (collect_circ) {
                 bool hits_circ = false;
                 for (size_t mi = 0; mi < mins.size() && !hits_circ; ++mi) {
-                    const auto* ke = idx.find_span(mins[mi].key, mins[mi].hash);
+                    const uint64_t h = mins[mi].hash;
+                    if (((circ_bloom[(h >> 6) & kCircBloomMask] >> (h & 63u)) & 1ULL) == 0ULL) continue;
+                    const auto* ke = idx.find_span(mins[mi].key, h);
                     if (!ke) continue;
                     for (uint32_t j = 0; j < ke->len; ++j) {
                         if ((*circ_ctg_flag)[HpcIndex::unpack_rid(idx.postings[(size_t)(ke->beg + j)])]) { hits_circ = true; break; }

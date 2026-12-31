@@ -36,6 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     p_asm.add_argument("--gfa-noseq", default=None, help="Optional lightweight GFA v1.0 path with '*' sequences and exact LN:i:/rd:i:/KC:i: tags (Bandage-friendly).")
     p_asm.add_argument("--gfa-hap1", default=None, help="Optional output Hap1 GFA v1.0 path.")
     p_asm.add_argument("--gfa-hap2", default=None, help="Optional output Hap2 GFA v1.0 path.")
+    p_asm.add_argument("--haplotypes-dir", default=None, help="Output directory for all P inferred haplotype FASTAs (hap1..hapP.fa[.gz])")
     p_asm.add_argument("--checkpoint-dir", default=None, help="Optional persistent directory for Stage B (EC) and Stage C (OVL) checkpoint/resume.")
     p_asm.add_argument("--quiet", action="store_true", help="Suppress live carina_core stderr progress streaming.")
     p_asm.add_argument("--unphased-joins", default=None, help="Optional output BED of the places that rest on a guess (external-memory mode). join_N: the haplotypes are joined and only the phase is open. loop_N: a repeat longer than the reads that one chromosome seems to pass twice. In primary contigs also change_N: from one haplotype to another, and repeat_N: a repeat passed once more where the contigs end.")
@@ -77,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
                 hic2=args.h2,
                 tmp_dir=args.tmp_dir,
                 checkpoint_dir=args.checkpoint_dir,
+            haplotypes_dir=args.haplotypes_dir,
                 external_mem=args.external_mem,
                 out_gfa=args.gfa,
                 out_gfa_noseq=args.gfa_noseq,

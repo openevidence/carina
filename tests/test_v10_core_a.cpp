@@ -1,4 +1,5 @@
 #include "parent_rows.hpp"
+#include "carina/carina_short_multik.hpp"
 #include "carina/v10/types.hpp"
 #include "carina/v10/hpc_seed.hpp"
 #include "carina/v10/ovl_graph.hpp"
@@ -478,7 +479,27 @@ static bool test_checkpoint_vector_is_bounded() {
     return ok;
 }
 
+// The reads that the lesser strain needs grow with the depth of the greater one, also where exp(-depth) is no longer a double.
+static bool test_majority_mean_grows_with_depth() {
+    using carina_short::detail::truncated_poisson_majority_mean;
+    bool ok = true;
+    double before = 0.0;
+    for (const double cov : {30.0, 60.0, 1000.0, 10000.0, 20000.0, 27000.0, 30000.0, 50000.0, 100000.0, 1000000.0}) {
+        const double mean = truncated_poisson_majority_mean(cov, 0.005, 4e6);
+        std::cout << "  majority_mean(" << cov << ")=" << mean << "\n";
+        ok = ok && mean >= before;
+        before = mean;
+    }
+    // What the sum from zero gave where it still could.
+    for (const auto& [cov, mean] : {std::pair{30.0, 7.57958}, {60.0, 8.73895}, {1000.0, 39.3689}, {10000.0, 293.011}})
+        ok = ok && std::abs(truncated_poisson_majority_mean(cov, 0.005, 4e6) / mean - 1.0) < 1e-5;
+    ok = ok && truncated_poisson_majority_mean(50000.0, 0.005, 4e6) > 1300.0 && truncated_poisson_majority_mean(100000.0, 0.005, 4e6) > 2700.0;
+    std::cout << "[test_majority_mean_grows_with_depth] -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
 int main(int argc, char** argv) {
+    if (!test_majority_mean_grows_with_depth()) return 1;
     { const char* tmp = std::getenv("CARINA_TEST_TMP"); if (!test_unconfirmed_ends_are_cut(tmp && tmp[0] ? tmp : ".")) return 1; }
     if (!test_edit_distance_is_exact()) return 1;
     if (!test_edit_path_is_exact()) return 1;

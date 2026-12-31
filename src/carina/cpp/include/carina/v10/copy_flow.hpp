@@ -1512,20 +1512,28 @@ private:
     }
 
     WalkCosts prices(CopyFlowSolution& sol, const Reads& s) const {
-        const size_t U = in_.units.size();
+        [[maybe_unused]] const int eff_nt = n_threads_;
+        const size_t U = in_.units.size(), E = in_.edges.size();
         WalkCosts c;
         std::vector<double> once_each(U);
+        #pragma omp parallel for num_threads(eff_nt) schedule(static) if (eff_nt > 1 && U >= 4096u)
         for (size_t u = 0; u < U; ++u) once_each[u] = once(sol, u, s.got[u]);
         const std::vector<double> given = taken_from_others(sol, s);
+        c.first.resize(U); c.next.resize(U); c.reads.resize(U); c.guess.resize(U);
+        #pragma omp parallel for num_threads(eff_nt) schedule(static) if (eff_nt > 1 && U >= 4096u)
         for (size_t u = 0; u < U; ++u) {
             const double n = s.got[u], one = once_each[u], mean = mean_reads(sol, u);
-            c.first.push_back(in_.units[u].label + one - never(sol, u, one, s, given[u]));
-            c.next.push_back(in_.units[u].label + mean);
-            c.reads.push_back(n);
-            c.guess.push_back(std::max(2 + (int32_t)std::ceil(std::min(n, n / mean)), 2 * sol.walks.copies[u]));
+            c.first[u] = in_.units[u].label + one - never(sol, u, one, s, given[u]);
+            c.next[u] = in_.units[u].label + mean;
+            c.reads[u] = n;
+            c.guess[u] = std::max(2 + (int32_t)std::ceil(std::min(n, n / mean)), 2 * sol.walks.copies[u]);
         }
-        for (size_t e = 0; e < in_.edges.size(); ++e) c.edge.push_back(edge_cost(sol, e));
-        for (size_t v = 0; v < 2 * U; ++v) c.end.push_back(end_cost(sol, v));
+        c.edge.resize(E);
+        #pragma omp parallel for num_threads(eff_nt) schedule(static) if (eff_nt > 1 && E >= 4096u)
+        for (size_t e = 0; e < E; ++e) c.edge[e] = edge_cost(sol, e);
+        c.end.resize(2 * U);
+        #pragma omp parallel for num_threads(eff_nt) schedule(static) if (eff_nt > 1 && U >= 4096u)
+        for (size_t v = 0; v < 2 * U; ++v) c.end[v] = end_cost(sol, v);
         return c;
     }
 

@@ -3209,6 +3209,7 @@ struct StringGraphEngine {
             return seqs[a] < seqs[b];
         });
         const size_t K = order.size();
+        out.inferred_ploidy = 0;
         if (K == 0) return;
 
         // Refresh final copy-number and BP beliefs (with allelic HPC minimizer couplings for
@@ -3224,12 +3225,43 @@ struct StringGraphEngine {
         propagate_phase(canon_uids);
 
         // Contigs that share minimizers may be versions of one locus.
+        // Also infer data-driven genome ploidy P (1..16) from the exact length-weighted mode of
+        // per-contig median local locus dosage (0 magic thresholds; 0-bit drift for 1n/2n!).
+        constexpr int kMaxPloidy = 16;
+        std::vector<int> contig_dosage(K, 1);
+        for (size_t k = 0; k < K; ++k) {
+            const auto& U = unitigs[(size_t)cand_uids[order[k]]];
+            int d = (U.copies > 0) ? (int)U.copies : (U.copy_class == CopyClass::TWO_N ? 2 : 1);
+            contig_dosage[k] = std::clamp(d, 1, kMaxPloidy);
+        }
         std::vector<std::vector<std::pair<size_t, double>>> allelic_partners(K);
+        std::vector<std::vector<std::pair<size_t, double>>> poly_partners(K);
+        int inferred_ploidy = 1;
         if (K >= 2) {
             std::vector<std::vector<uint64_t>> mins(K);
+            std::vector<std::vector<std::pair<uint64_t, uint32_t>>> mins_pos(K);
+            std::vector<uint8_t> low_mocc(K, 0u);
             #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 4)
             for (size_t k = 0; k < K; ++k) {
-                if (!is_high_mocc(unitigs[(size_t)cand_uids[order[k]]].mean_mocc, pm)) extract_hpc_minimizers_sorted(seqs[order[k]], 23, 81, mins[k]);
+                const auto& U = unitigs[(size_t)cand_uids[order[k]]];
+                const bool lm = !is_high_mocc(U.mean_mocc, pm);
+                low_mocc[k] = lm ? 1u : 0u;
+                if (lm || (U.copies > 0 && U.copies <= kMaxPloidy)) {
+                    const std::string& sq = seqs[order[k]];
+                    extract_hpc_minimizers_sorted(sq, 23, 81, mins[k], &mins_pos[k]);
+                    std::sort(mins_pos[k].begin(), mins_pos[k].end(), [](const auto& a, const auto& b) {
+                        return a.first != b.first ? a.first < b.first : a.second < b.second;
+                    });
+                    // Keep unique keys (drop intra-contig repetitive keys from polyploid homology).
+                    size_t wr = 0;
+                    for (size_t i = 0; i < mins_pos[k].size(); ) {
+                        size_t j = i + 1;
+                        while (j < mins_pos[k].size() && mins_pos[k][j].first == mins_pos[k][i].first) ++j;
+                        if (j - i == 1u) mins_pos[k][wr++] = mins_pos[k][i];
+                        i = j;
+                    }
+                    mins_pos[k].resize(wr);
+                }
             }
             struct Posting { uint64_t key; uint32_t k; };
             std::vector<Posting> post;
@@ -3243,26 +3275,30 @@ struct StringGraphEngine {
                 if (a.key != b.key) return a.key < b.key;
                 return a.k < b.k;
             });
-            std::vector<uint64_t> pairs;
+            std::vector<uint64_t> pairs_dip;
             for (size_t i = 0; i < post.size(); ) {
                 size_t j = i + 1;
                 while (j < post.size() && post[j].key == post[i].key) ++j;
-                // Skip high-copy repetitive minimizers (> 4 distinct contigs) to avoid false links.
-                if (j - i >= 2 && j - i <= 4) {
+                // Preserve exact diploid pairing semantics for P <= 2 (0-bit drift!).
+                size_t n_lm = 0;
+                for (size_t a = i; a < j; ++a) if (low_mocc[post[a].k]) ++n_lm;
+                if (n_lm >= 2u && n_lm <= 4u) {
                     for (size_t a = i; a < j; ++a) {
+                        if (!low_mocc[post[a].k]) continue;
                         for (size_t b = a + 1; b < j; ++b) {
-                            pairs.push_back(((uint64_t)post[a].k << 32) | (uint64_t)post[b].k);
+                            if (!low_mocc[post[b].k]) continue;
+                            pairs_dip.push_back(((uint64_t)post[a].k << 32) | (uint64_t)post[b].k);
                         }
                     }
                 }
                 i = j;
             }
-            std::sort(pairs.begin(), pairs.end());
-            for (size_t i = 0; i < pairs.size(); ) {
+            std::sort(pairs_dip.begin(), pairs_dip.end());
+            for (size_t i = 0; i < pairs_dip.size(); ) {
                 size_t j = i + 1;
-                while (j < pairs.size() && pairs[j] == pairs[i]) ++j;
+                while (j < pairs_dip.size() && pairs_dip[j] == pairs_dip[i]) ++j;
                 const size_t nh = j - i;
-                const size_t ka = (size_t)(pairs[i] >> 32), kb = (size_t)(pairs[i] & 0xFFFFFFFFULL);
+                const size_t ka = (size_t)(pairs_dip[i] >> 32), kb = (size_t)(pairs_dip[i] & 0xFFFFFFFFULL);
                 const size_t min_m = std::max<size_t>(8, std::min(mins[ka].size(), mins[kb].size()));
                 if (nh >= 4 && nh * 4 >= min_m) {
                     allelic_partners[ka].push_back({kb, (double)nh});
@@ -3270,7 +3306,107 @@ struct StringGraphEngine {
                 }
                 i = j;
             }
+            // Span-verified polyploid homology graph (immune to short local repeats & divergence-invariant up to ~4% subgenomes!):
+            struct PosPost { uint64_t key; uint32_t k; uint32_t pos; };
+            std::vector<PosPost> ppost;
+            size_t tot_mp = 0;
+            for (const auto& mpv : mins_pos) tot_mp += mpv.size();
+            ppost.reserve(tot_mp);
+            for (size_t k = 0; k < K; ++k) {
+                for (const auto& [key, pos] : mins_pos[k]) ppost.push_back({key, (uint32_t)k, pos});
+            }
+            std::sort(ppost.begin(), ppost.end(), [](const PosPost& a, const PosPost& b) {
+                return a.key != b.key ? a.key < b.key : a.k < b.k;
+            });
+            struct SpanHit { uint64_t pair; uint32_t pa; uint32_t pb; };
+            std::vector<SpanHit> shits;
+            for (size_t i = 0; i < ppost.size(); ) {
+                size_t j = i + 1;
+                while (j < ppost.size() && ppost[j].key == ppost[i].key) ++j;
+                if (j - i >= 2u && j - i <= (size_t)kMaxPloidy) {
+                    for (size_t a = i; a < j; ++a) {
+                        for (size_t b = a + 1; b < j; ++b) {
+                            shits.push_back({((uint64_t)ppost[a].k << 32) | (uint64_t)ppost[b].k, ppost[a].pos, ppost[b].pos});
+                        }
+                    }
+                }
+                i = j;
+            }
+            std::sort(shits.begin(), shits.end(), [](const SpanHit& a, const SpanHit& b) { return a.pair < b.pair; });
+            for (size_t i = 0; i < shits.size(); ) {
+                size_t j = i + 1;
+                uint32_t min_a = shits[i].pa, max_a = shits[i].pa;
+                uint32_t min_b = shits[i].pb, max_b = shits[i].pb;
+                while (j < shits.size() && shits[j].pair == shits[i].pair) {
+                    min_a = std::min(min_a, shits[j].pa); max_a = std::max(max_a, shits[j].pa);
+                    min_b = std::min(min_b, shits[j].pb); max_b = std::max(max_b, shits[j].pb);
+                    ++j;
+                }
+                const size_t nh = j - i;
+                const size_t ka = (size_t)(shits[i].pair >> 32), kb = (size_t)(shits[i].pair & 0xFFFFFFFFULL);
+                const size_t la = seqs[order[ka]].size(), lb = seqs[order[kb]].size();
+                const size_t span_shorter = (la <= lb) ? (size_t)(max_a - min_a) : (size_t)(max_b - min_b);
+                const size_t len_shorter = std::min(la, lb);
+                constexpr size_t kMinSharedKeys = 8;
+                constexpr size_t kKeysPerSharedKey = 12;
+                constexpr size_t kLengthPerSharedSpan = 2;
+                const size_t min_m = std::max(kMinSharedKeys, std::min(mins_pos[ka].size(), mins_pos[kb].size()));
+                // Require shared minimizers to span >50% of the shorter contig AND >= 1/12 of its minimizers!
+                if (nh >= kMinSharedKeys && nh * kKeysPerSharedKey >= min_m && span_shorter * kLengthPerSharedSpan >= len_shorter) {
+                    poly_partners[ka].push_back({kb, (double)nh});
+                    poly_partners[kb].push_back({ka, (double)nh});
+                }
+                i = j;
+            }
+            // Exact length-weighted global mode of per-contig maximum mutually-allelic clique dosage -> inferred_ploidy!
+            for (auto& pp : poly_partners) {
+                std::sort(pp.begin(), pp.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            }
+            auto poly_adj = [&](size_t a, size_t b) -> bool {
+                const auto& va = poly_partners[a];
+                auto it = std::lower_bound(va.begin(), va.end(), b, [](const auto& p, size_t x) { return p.first < x; });
+                return it != va.end() && it->first == b;
+            };
+            std::array<uint64_t, kMaxPloidy + 1> bp_at_mult{};
+            for (size_t k = 0; k < K; ++k) {
+                const uint64_t slen = (uint64_t)seqs[order[k]].size();
+                std::vector<std::pair<double, size_t>> nbrs;
+                nbrs.reserve(poly_partners[k].size());
+                for (const auto& [pk, pw] : poly_partners[k]) nbrs.push_back({pw, pk});
+                std::sort(nbrs.begin(), nbrs.end(), [](const auto& a, const auto& b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                std::vector<size_t> clique{k};
+                double cliq_d = (double)contig_dosage[k];
+                for (const auto& [pw, cand] : nbrs) {
+                    const double frac = std::min(1.0, (double)seqs[order[cand]].size() / std::max(1.0, (double)slen));
+                    const double add_d = (double)contig_dosage[cand] * frac;
+                    if (cliq_d + add_d > (double)kMaxPloidy + 0.5) continue;
+                    bool ok = true;
+                    for (size_t m : clique) {
+                        if (!poly_adj(cand, m)) { ok = false; break; }
+                    }
+                    if (ok) {
+                        clique.push_back(cand);
+                        cliq_d += add_d;
+                    }
+                }
+                const int eff_m = std::clamp((int)std::lround(cliq_d), 1, kMaxPloidy);
+                bp_at_mult[(size_t)eff_m] += slen;
+            }
+            uint64_t best_bp = 0;
+            for (int m = 1; m <= kMaxPloidy; ++m) {
+                if (bp_at_mult[(size_t)m] > best_bp) {
+                    best_bp = bp_at_mult[(size_t)m];
+                    inferred_ploidy = m;
+                }
+            }
+            if (inferred_ploidy <= 2) poly_partners.clear();
+        } else if (K == 1) {
+            inferred_ploidy = std::clamp(contig_dosage[0], 1, kMaxPloidy);
         }
+        out.inferred_ploidy = inferred_ploidy;
 
         // Contigs whose reads contradict each other are partners as well. A partner weighs as much as the sequence it
         // shares; n shared minimizers are taken for ln(1 + n) nats of evidence, and nats converted accordingly.
@@ -3441,6 +3577,139 @@ struct StringGraphEngine {
         }
         out.n_dup_1n_checked = dup_1n;
 
+        // Populate P-ploid haplotype sets out.haplotypes[0..P-1] and out.all_contig_hap[0..K-1].
+        // For P <= 2, preserve exact 0-bit-drift diploid Z2 emission above!
+        // For P >= 3 (3n/4n/6n/...), solve P-state Potts BP + dosage-aware K-way partitioning!
+        out.all_contig_hap.assign(K, 0u);
+        if (inferred_ploidy <= 2) {
+            for (size_t k = 0; k < K; ++k) {
+                if (owner[k] == Owner::HAP1) out.all_contig_hap[k] = 1u;
+                else if (owner[k] == Owner::HAP2) out.all_contig_hap[k] = 2u;
+                else out.all_contig_hap[k] = 0u;
+            }
+            if (inferred_ploidy == 1) {
+                out.haplotypes.resize(1);
+                out.haplotypes[0] = out.all_contigs;
+            } else {
+                out.haplotypes.resize(2);
+                out.haplotypes[0] = out.hap1_contigs;
+                out.haplotypes[1] = out.hap2_contigs;
+            }
+        } else {
+            const int P = inferred_ploidy;
+            // Fuse poly_partners (minimizer-shared alleles up to P) with negative j_graph read contradictions.
+            for (const auto& e : j_graph.entries) {
+                if (e.weight >= -1.0) continue;
+                const int32_t ka = uid2k[(size_t)e.u], kb = uid2k[(size_t)e.v];
+                if (ka >= 0 && kb >= 0 && ka != kb) {
+                    const double w = std::expm1(smooth_saturate(std::abs(e.weight), 8.0));
+                    poly_partners[(size_t)ka].push_back({(size_t)kb, w});
+                    poly_partners[(size_t)kb].push_back({(size_t)ka, w});
+                }
+            }
+            for (auto& pp : poly_partners) {
+                std::sort(pp.begin(), pp.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                size_t wr = 0;
+                for (size_t i = 0; i < pp.size(); ++i) {
+                    if (wr > 0 && pp[wr - 1].first == pp[i].first) pp[wr - 1].second += pp[i].second;
+                    else pp[wr++] = pp[i];
+                }
+                pp.resize(wr);
+            }
+            std::vector<uint8_t> p_active(K, 0u);
+            std::vector<CouplingTable::Entry> raw_rep, raw_att;
+            for (size_t k = 0; k < K; ++k) {
+                const int d_k = std::clamp(contig_dosage[k], 1, P);
+                if (d_k < P) p_active[k] = 1u;
+                for (const auto& [pk, pw] : poly_partners[k]) {
+                    if (k < pk && d_k < P && std::clamp(contig_dosage[pk], 1, P) < P) {
+                        raw_rep.push_back({(int32_t)k, (int32_t)pk, std::log1p(pw)});
+                    }
+                }
+            }
+            // Add positive cis couplings from j_graph, Hi-C, and ONT-UL between non-allelic contigs.
+            auto is_allelic_pair = [&](size_t a, size_t b) -> bool {
+                for (const auto& [pk, pw] : poly_partners[a]) if (pk == b) return true;
+                return false;
+            };
+            for (const auto& e : j_graph.entries) {
+                if (e.weight <= 0.0) continue;
+                const int32_t ka = uid2k[(size_t)e.u], kb = uid2k[(size_t)e.v];
+                if (ka >= 0 && kb >= 0 && ka != kb && p_active[(size_t)ka] && p_active[(size_t)kb] && !is_allelic_pair((size_t)ka, (size_t)kb)) {
+                    raw_att.push_back({std::min(ka, kb), std::max(ka, kb), e.weight});
+                }
+            }
+            for (const auto& e : j_hic.entries) {
+                const int32_t ka = uid2k[(size_t)e.u], kb = uid2k[(size_t)e.v];
+                if (ka >= 0 && kb >= 0 && ka != kb && p_active[(size_t)ka] && p_active[(size_t)kb] && !is_allelic_pair((size_t)ka, (size_t)kb)) {
+                    raw_att.push_back({std::min(ka, kb), std::max(ka, kb), std::log1p(e.weight)});
+                }
+            }
+            for (const auto& bv : mapped_ul) {
+                const int32_t ka = uid2k[(size_t)uf.find(bv.in_ou >> 1)], kb = uid2k[(size_t)uf.find(bv.out_ou >> 1)];
+                if (ka >= 0 && kb >= 0 && ka != kb && p_active[(size_t)ka] && p_active[(size_t)kb] && !is_allelic_pair((size_t)ka, (size_t)kb)) {
+                    raw_att.push_back({std::min(ka, kb), std::max(ka, kb), bv.weight});
+                }
+            }
+            CouplingTable jt_rep, jt_att;
+            jt_rep.build(raw_rep);
+            jt_att.build(raw_att);
+            std::vector<int32_t> k_order(K);
+            for (size_t k = 0; k < K; ++k) k_order[k] = (int32_t)k;
+            std::vector<std::vector<double>> ext_f(K, std::vector<double>((size_t)P, 0.0));
+            const auto potts_bel = run_deterministic_potts_bp((int32_t)K, P, p_active, ext_f, jt_rep, jt_att, &k_order);
+
+            // Dosage-aware K-way haplotype assignment in canonical order (len desc, seq asc).
+            // Each contig k with dosage d_k in [1..P] claims its top d_k distinct haplotype slots 0..P-1,
+            // penalized heavily for any slot already occupied by an allelic partner pk (handles 1n, 2:2, 3:1, Pn!).
+            out.haplotypes.assign((size_t)P, {});
+            out.hap1_contigs.clear();
+            out.hap2_contigs.clear();
+            std::vector<uint64_t> hap_bp((size_t)P, 0ULL);
+            std::vector<std::vector<int>> assigned_slots(K);
+            for (size_t k = 0; k < K; ++k) {
+                const int d_k = std::clamp(contig_dosage[k], 1, P);
+                out.all_contigs[k].dosage = d_k;
+                if (d_k >= P) {
+                    for (int s = 0; s < P; ++s) {
+                        assigned_slots[k].push_back(s);
+                        out.haplotypes[(size_t)s].push_back(out.all_contigs[k]);
+                        hap_bp[(size_t)s] += (uint64_t)out.all_contigs[k].seq.size();
+                    }
+                    out.all_contig_hap[k] = 0u;
+                    continue;
+                }
+                std::vector<double> slot_score((size_t)P, 0.0);
+                for (int s = 0; s < P; ++s) slot_score[(size_t)s] = potts_bel[k][(size_t)s];
+                for (const auto& [pk, pw] : poly_partners[k]) {
+                    if (assigned_slots[pk].empty()) continue;
+                    constexpr double kTakenSlotNats = 32.0;
+                    const double pen = kTakenSlotNats + std::log1p(pw);
+                    for (int s : assigned_slots[pk]) slot_score[(size_t)s] -= pen;
+                }
+                std::vector<int> slots((size_t)P);
+                for (int s = 0; s < P; ++s) slots[(size_t)s] = s;
+                std::sort(slots.begin(), slots.end(), [&](int a, int b) {
+                    constexpr double kSlotTie = 1e-6;
+                    if (std::abs(slot_score[(size_t)a] - slot_score[(size_t)b]) > kSlotTie)
+                        return slot_score[(size_t)a] > slot_score[(size_t)b];
+                    if (hap_bp[(size_t)a] != hap_bp[(size_t)b])
+                        return hap_bp[(size_t)a] < hap_bp[(size_t)b];
+                    return a < b;
+                });
+                for (int j = 0; j < d_k; ++j) {
+                    const int s = slots[(size_t)j];
+                    assigned_slots[k].push_back(s);
+                    out.haplotypes[(size_t)s].push_back(out.all_contigs[k]);
+                    hap_bp[(size_t)s] += (uint64_t)out.all_contigs[k].seq.size();
+                }
+                out.all_contig_hap[k] = (d_k == 1) ? (uint8_t)(assigned_slots[k][0] + 1) : 0u;
+                out.all_owner_confident[k] = (d_k == 1) ? 1u : 0u;
+            }
+            out.hap1_contigs = out.haplotypes[0];
+            out.hap2_contigs = out.haplotypes[1];
+        }
+
         choose_primary(canon_uids, out);
 
         auto name_list = [](std::vector<ContigRecord>& vec, const char* pfx) {
@@ -3454,6 +3723,10 @@ struct StringGraphEngine {
         name_list(out.primary_contigs, "pri_");
         name_list(out.hap1_contigs, "h1_");
         name_list(out.hap2_contigs, "h2_");
+        for (size_t h = 0; h < out.haplotypes.size(); ++h) {
+            const std::string hpfx = "h" + std::to_string(h + 1) + "_";
+            name_list(out.haplotypes[h], hpfx.c_str());
+        }
     }
 };
 

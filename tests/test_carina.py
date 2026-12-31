@@ -1875,3 +1875,42 @@ def test_fail_closed_truncated_and_misframed_fastq_fasta(tmp_path: Path) -> None
     f_mat.write_bytes(b"".join(f"@m{i}\n".encode() + _s2[:200] + b"\n+\n" + b"I" * 200 + b"\n" for i in range(40)))
     with pytest.raises((RuntimeError, ValueError)):
         assemble(reads=str(f_ch), paternal=str(f_pat), maternal=str(f_mat), out_fasta=str(tmp_path / "trio_bad.out.fa"), threads=2)
+
+
+def test_ultra_shallow_second_strain_no_misphased_duplicates(tmp_path: Path) -> None:
+    """Truncated-Poisson majority-survival law prevents 60x + 2-3x sub-consensus second strains from emitting >500 kb of mis-phased major duplicates."""
+    import random
+    rng = random.Random(1601)
+    L = 400_000
+    major = "".join(rng.choice("ACGT") for _ in range(L))
+    ml = list(major)
+    for i in range(L):
+        if rng.random() < 0.01:
+            ml[i] = rng.choice([b for b in "ACGT" if b != ml[i]])
+    minor = "".join(ml)
+    comp = str.maketrans("ACGT", "TGCA")
+    r1_p, r2_p = tmp_path / "r1.fq", tmp_path / "r2.fq"
+    with r1_p.open("w") as f1, r2_p.open("w") as f2:
+        rid = 0
+        for seq, depth in ((major, 60.0), (minor, 3.0)):
+            circ = seq + seq[:800]
+            n_pairs = int(depth * L / 300.0)
+            for _ in range(n_pairs):
+                fl = max(220, min(650, int(rng.gauss(400, 55))))
+                pos = rng.randrange(L)
+                frag = circ[pos : pos + fl]
+                u = list(frag[:150])
+                w = list(frag[-150:].translate(comp)[::-1])
+                for arr in (u, w):
+                    for j in range(150):
+                        if rng.random() < 0.002:
+                            arr[j] = rng.choice([b for b in "ACGT" if b != arr[j]])
+                if rng.random() < 0.5:
+                    u, w = w, u
+                f1.write(f"@r{rid}/1\n{''.join(u)}\n+\n{'I'*150}\n")
+                f2.write(f"@r{rid}/2\n{''.join(w)}\n+\n{'I'*150}\n")
+                rid += 1
+    out_fa = tmp_path / "asm.fa"
+    res = assemble(r1_p, out_fa, reads2=r2_p, threads=4, quiet=True)
+    assert res.total_bp >= int(0.95 * L), f"Major strain under-recovered: {res.total_bp}"
+    assert res.total_bp <= int(1.25 * L), f"Ultra-shallow 3x second strain emitted mis-phased duplicates: {res.total_bp} vs {L}"

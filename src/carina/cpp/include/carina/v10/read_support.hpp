@@ -153,29 +153,58 @@ inline ReadSupport count_read_kmers(const std::vector<const carina_ext::PackedRe
             for (size_t i = 0; i < used; ++i) count.add(pending[i]);
             used = 0;
         };
-        std::string seq;
+        std::vector<uint8_t> raw_2b;
+        auto push_kmer = [&](uint64_t hash) {
+#if defined(__GNUC__) || defined(__clang__)
+            constexpr size_t width = detail::BlockedCbf2::kWordsPerBlock;
+            const auto* first = count.words.data() + (hash & count.block_mask) * width;
+            __builtin_prefetch(first, 1);
+            __builtin_prefetch(first + width - 1, 1);
+#endif
+            pending[used++] = hash;
+            if (used == batch) flush();
+        };
         #pragma omp for schedule(dynamic)
         for (size_t b = 0; b < pages.size(); ++b) for (uint32_t rid : pages[b]) {
-            reads.decode_seq(rid, seq);
+            const uint32_t len = reads.meta[rid].len;
+            const uint8_t* p = reads.raw_2bit_ptr(rid, raw_2b);
+            if (!p || (int)len < kK) continue;
             uint64_t kf = 0, kr = 0;
-            int run = 0;
-            for (const char c : seq) {
-                if (c == 'N' || c == 'n') { run = 0; continue; }
-                const uint64_t b = (uint64_t)carina::base2code(c) & 3ULL;
-                kf = ((kf << 2) | b) & kMask;
-                kr = (kr >> 2) | ((3ULL - b) << 60);
-                if (++run >= kK) {
-                    const uint64_t hash = detail::mix64_pol(std::min(kf, kr));
-#if defined(__GNUC__) || defined(__clang__)
-                    constexpr size_t width = detail::BlockedCbf2::kWordsPerBlock;
-                    const auto* first = count.words.data() + (hash & count.block_mask) * width;
-                    // The block need not start on a cache-line boundary.
-                    __builtin_prefetch(first, 1);
-                    __builtin_prefetch(first + width - 1, 1);
+            uint32_t pos = 0;
+            for (; pos < (uint32_t)(kK - 1); ++pos) {
+                const uint64_t bc = (uint64_t)((p[pos >> 2] >> ((pos & 3u) << 1)) & 3u);
+                kf = ((kf << 2) | bc) & kMask;
+                kr = (kr >> 2) | ((3ULL - bc) << 60);
+            }
+#if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__))
+            using V4 = uint64_t __attribute__((vector_size(32)));
+            for (; pos + 8u <= len; pos += 4u) {
+                uint16_t w16 = 0;
+                std::memcpy(&w16, p + (pos >> 2), 2);
+                w16 >>= ((pos & 3u) << 1);
+                const uint64_t c0 = w16 & 3u, c1 = (w16 >> 2) & 3u, c2 = (w16 >> 4) & 3u, c3 = (w16 >> 6) & 3u;
+                const uint64_t f0 = ((kf << 2) | c0) & kMask;
+                const uint64_t r0 = (kr >> 2) | ((3ULL - c0) << 60);
+                const uint64_t f1 = ((f0 << 2) | c1) & kMask;
+                const uint64_t r1 = (r0 >> 2) | ((3ULL - c1) << 60);
+                const uint64_t f2 = ((f1 << 2) | c2) & kMask;
+                const uint64_t r2 = (r1 >> 2) | ((3ULL - c2) << 60);
+                const uint64_t f3 = ((f2 << 2) | c3) & kMask;
+                const uint64_t r3 = (r2 >> 2) | ((3ULL - c3) << 60);
+                kf = f3; kr = r3;
+                V4 x = {f0 < r0 ? f0 : r0, f1 < r1 ? f1 : r1, f2 < r2 ? f2 : r2, f3 < r3 ? f3 : r3};
+                x += 0x9e3779b97f4a7c15ULL;
+                x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+                const V4 hv = x ^ (x >> 31);
+                push_kmer(hv[0]); push_kmer(hv[1]); push_kmer(hv[2]); push_kmer(hv[3]);
+            }
 #endif
-                    pending[used++] = hash;
-                    if (used == batch) flush();
-                }
+            for (; pos < len; ++pos) {
+                const uint64_t bc = (uint64_t)((p[pos >> 2] >> ((pos & 3u) << 1)) & 3u);
+                kf = ((kf << 2) | bc) & kMask;
+                kr = (kr >> 2) | ((3ULL - bc) << 60);
+                push_kmer(detail::mix64_pol(std::min(kf, kr)));
             }
         }
         flush();
