@@ -152,7 +152,7 @@ Token word(const HpcIndex& index, const std::string& s, uint32_t pos) {
     if (hash & index.sketch_mask) rank = 250;
     else if (count > index.tier0_max) rank = std::bit_width(count);
     else if (count < index.min_tier0) rank = 200;
-    const uint8_t tier = rank == 0 ? 0 : rank >= 200 ? 2 : 1;
+    const uint8_t tier = rank == 0 ? 0 : rank == 250 ? 3 : rank == 200 ? 2 : 1;
     return {{key, hash, pos, static_cast<uint8_t>(r < f), tier}, rank};
 }
 

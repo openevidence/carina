@@ -299,7 +299,7 @@ static inline OvlGraph discover_overlaps(
     });
     for (uint32_t r = 0; r < N; ++r) rank[order[r]] = r;
 
-    const HpcSeedParams sp = calibrate_hpc_seed(store.total_rle_bases, std::min(init_eps_hpc, 0.5), 51);
+    const HpcSeedParams sp = calibrate_hpc_seed(store.total_rle_bases, std::min(init_eps_hpc, 0.5), 51, word_chance(store));
     HpcIndex idx;
     if (!idx.build_from_reads(store, sp.K, sp.W, tmp_dir + "/ovl_idx", n_threads)) {
         std::cerr << "[ERROR] Failed building v10 Overlap HpcIndex\n";
@@ -337,7 +337,7 @@ static inline OvlGraph discover_overlaps(
 
     std::cerr << "[CARINA-V10-OVL] idx " << std::fixed << std::setprecision(2) << t_idx
               << "s (K=" << sp.K << " W=" << sp.W << " S=" << (idx.sketch_mask + 1ULL)
-              << " again=" << idx.seen_again << " med=" << idx.med_occ << " keys=" << idx.total_kept_keys
+              << " again=" << idx.seen_again << " from=" << idx.min_tier0 << " med=" << idx.med_occ << " keys=" << idx.total_kept_keys
               << " post=" << idx.total_kept_postings << " eps_post=" << std::scientific << std::setprecision(2)
               << emp_eps_post << std::fixed << " div_llr=" << std::setprecision(2) << min_div_llr << ")\n";
 
@@ -548,7 +548,7 @@ static inline OvlGraph discover_overlaps(
                 const uint32_t v = hits[gi].v();
                 const uint8_t rc = hits[gi].rc();
                 const int Lv = (int)store.meta[v].rle_len;
-                CandG top2[2]{};
+                CandG top2[2]{}, likeliest{};
                 int n_top = 0;
                 while (gi < hits.size() && hits[gi].v() == v && hits[gi].rc() == rc) {
                     const auto selection = hits.gather(gi, max_dg);
@@ -576,12 +576,16 @@ static inline OvlGraph discover_overlaps(
                         auto better_cg = [](const CandG& x, const CandG& y) noexcept {
                             return std::tie(x.worth, x.cnt, x.est_ovl) > std::tie(y.worth, y.cnt, y.est_ovl);
                         };
+                        // Within a tandem repeat two reads share some seeds at every shift, and the longest overlap is worth the most although
+                        // more speaks for a shorter one. So that for which the most speaks is one of the two.
+                        if (n_top == 0 || std::tie(cg.same, cg.cnt, cg.est_ovl) > std::tie(likeliest.same, likeliest.cnt, likeliest.est_ovl)) likeliest = cg;
                         if (n_top == 0) { top2[0] = cg; n_top = 1; }
                         else if (better_cg(cg, top2[0])) { top2[1] = top2[0]; top2[0] = cg; n_top = 2; }
                         else if (n_top == 1 || better_cg(cg, top2[1])) { top2[1] = cg; n_top = 2; }
                     }
                     gi = hj;
                 }
+                if (n_top == 2 && likeliest.beg != top2[0].beg) top2[1] = likeliest;
                 for (int ti = 0; ti < n_top; ++ti) bkts[top2[ti].bkt].push_back(top2[ti]);
             }
 

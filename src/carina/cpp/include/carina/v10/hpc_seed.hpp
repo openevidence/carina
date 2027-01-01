@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -30,19 +31,53 @@ namespace carina::v10 {
 //    - Exact 128-bit keys (Key128) hold up to 63 bases (126 bits) with zero
 //      hash collisions; K <= 51 is capped at 102 bits and kept odd to forbid
 //      palindromes.
-//    - K satisfies both the random-collision lower bound 2 * 3^(K-1) >= G / 1e-4
-//      and the error-survival upper bound (1 - 2*eps)^K >= exp(-0.75), picking
-//      the largest odd K <= 51 surviving error so PSVs inside repeats resolve.
+//    - The largest odd K <= 51 that survives errors ((1 - 2*eps)^K >= exp(-0.75)) resolves PSVs inside repeats.
+//      But a word that is found elsewhere by chance once or more tells nothing of a place, however well it survives:
+//      K is never less than that takes (WordChance), whatever the error rate.
 // =============================================================================
 struct HpcSeedParams {
     int K = 51;
     int W = 51;
 };
 
+// How often is a word of a read found among others by chance? Runs follow each other as they do in these reads, on either strand: where
+// two bases are rare, or some of them seldom stand side by side, words tell less than log2(3) bits per run.
+class WordChance {
+public:
+    WordChance() { for (int a = 0; a < 4; ++a) for (int b = 0; b < 4; ++b) seen_[(size_t)a][(size_t)b] = a == b ? 0.0 : 1.0; }
+    void add(const std::string& bases) {
+        for (size_t i = 1; i < bases.size(); ++i) {
+            const unsigned a = carina::base2code(bases[i - 1]) & 3u, b = carina::base2code(bases[i]) & 3u;
+            seen_[a][b] += 1.0;
+            seen_[3u - b][3u - a] += 1.0;
+        }
+    }
+    void add(const WordChance& o) { for (size_t a = 0; a < 4; ++a) for (size_t b = 0; b < 4; ++b) seen_[a][b] += o.seen_[a][b]; }
+    // The number of places, among so many, at which a word of K runs stands by chance (or its reverse complement).
+    double found(double places, int K) const {
+        std::array<double, 4> of{}, same{};
+        double all = 0.0;
+        for (size_t a = 0; a < 4; ++a) { for (double x : seen_[a]) of[a] += x; all += of[a]; }
+        for (size_t a = 0; a < 4; ++a) same[a] = of[a] / all * (of[a] / all); // two words agree so far, and end with this base
+        for (int k = 1; k < K; ++k) {
+            std::array<double, 4> next{};
+            for (size_t a = 0; a < 4; ++a) for (size_t b = 0; b < 4; ++b) if (of[a] > 0.0) next[b] += same[a] * (seen_[a][b] / of[a]) * (seen_[a][b] / of[a]);
+            same = next;
+        }
+        return 2.0 * places * (same[0] + same[1] + same[2] + same[3]);
+    }
+
+private:
+    std::array<std::array<double, 4>, 4> seen_{}; // how often one base follows another
+};
+
+// `places`: how many are searched for a word (0: as many as there are runs).
 static inline HpcSeedParams calibrate_hpc_seed(
     uint64_t total_rle_bases,
     double emp_eps_hpc,
-    int max_k = 51
+    int max_k = 51,
+    const WordChance& chance = WordChance(),
+    uint64_t places = 0
 ) {
     constexpr int kMinK = 15;             // minimum odd K for unique short-read anchoring
     constexpr double kSurvLogBudget = 0.75; // -ln(exp(-0.75)) survival budget across a K-mer
@@ -55,6 +90,7 @@ static inline HpcSeedParams calibrate_hpc_seed(
 
     int K = std::clamp(k_surv, kMinK, cap_k);
     if ((K & 1) == 0) K = (K > kMinK) ? (K - 1) : kMinK;
+    while (K + 2 <= cap_k && chance.found((double)(places ? places : total_rle_bases), K) >= 1.0) K += 2;
 
     // Smooth logarithmic scaling of minimizer window W with corpus size, tightened
     // continuously when empirical HPC error rises so noisy reads retain dense anchors.
@@ -63,16 +99,26 @@ static inline HpcSeedParams calibrate_hpc_seed(
     constexpr int kMaxW = 71;                         // compact window ceiling for 3.1 Gb WGS
     constexpr double kWSlope = 13.0;                  // window growth per decade of corpus size
     constexpr double kErrWBudget = 0.45;              // inverse-error window scale for noisy reads
+    constexpr int kDensest = 3;                       // every other run begins a seed
 
     const double ratio = (double)std::max(total_rle_bases, kRefCorpusBases) / (double)kRefCorpusBases;
     const double log_scale = std::max(0.0, std::log10(ratio));
     int W = (int)std::llround((double)kMinW + kWSlope * log_scale);
     const int w_err = (int)std::llround(kErrWBudget / eps_eff);
-    if (W > w_err) W = w_err;
     if (W < kMinW) W = kMinW;
+    if (W > w_err) W = std::max(w_err, kDensest); // of a hundred words of noisy reads a few are read right twice: none is left out
     if (W > kMaxW) W = kMaxW;
     W |= 1;
     return {K, W};
+}
+
+// As it is in these reads: in a sample of them.
+static inline WordChance word_chance(const carina_ext::PackedReadStore& store) {
+    WordChance chance;
+    carina::RLESeq rle;
+    const size_t step = std::max<size_t>(1, store.size() / 4096); // as many as calibrate the index
+    for (size_t r = 0; r < store.size(); r += step) { store.decode_rle((uint32_t)r, rle); chance.add(rle.bases); }
+    return chance;
 }
 
 // =============================================================================
@@ -309,7 +355,7 @@ struct HpcMin {
     uint64_t hash = 0;
     uint32_t pos = 0;
     uint8_t ori = 0;
-    uint8_t tier = 0; // 0 = unique/low-copy PSV, 1 = heavy repeat, 2 = singleton/uncounted
+    uint8_t tier = 0; // 0 = unique/low-copy PSV, 1 = heavy repeat, 2 = in no more reads than by chance, 3 = not counted
 };
 
 // Choose context-free modimizer subsampling stride S (power of 2) for CMS counting.
@@ -633,7 +679,7 @@ public:
                 if (head == tail) throw std::logic_error("Uncovered minimizer window");
                 const auto& mn = dq[head];
                 if (mn.pos != last_emitted) {
-                    const uint8_t tier = mn.rank == 0u ? 0u : (mn.rank < 200u ? 1u : 2u);
+                    const uint8_t tier = mn.rank == 0u ? 0u : mn.rank < 200u ? 1u : mn.rank < 250u ? 2u : 3u;
                     if (out.size() > run_beg && !(out[run_beg].key == mn.key)) {
                         flush_str_run();
                         run_beg = out.size();
@@ -710,47 +756,65 @@ public:
             }
         }
 
-        // Pass 1b: Deterministic spectrum calibration from a uniform 1/16 read sample.
-        // Because each k-mer of multiplicity c is visited c times, the sample median
-        // over c >= 2 directly estimates the posting-weighted median coverage med_occ.
+        // Pass 1b: Deterministic spectrum calibration from a uniform read sample.
+        // Because each k-mer of multiplicity c is visited c times, the sample median over the
+        // counts that are not met by chance directly estimates the posting-weighted median coverage med_occ.
+        // What is met by chance the same reads tell when they are read backwards (not as the other strand): these words have the same bases,
+        // repeats and neighbours, but nobody has sequenced them; those that the read has
+        // forwards as well (ATATAT, or a satellite that is its own mirror image) are left out. A word counts as seen again from as many reads on
+        // as most of the words which so many have are not met by chance: 2 where reads are accurate, more where most words have errors and there
+        // are many of them. And what is met by chance does not count for the median.
         {
             const uint32_t step = std::max<uint32_t>(1u, N / 4096u);
             constexpr size_t kHistLen = 65536; // matches full uint16_t CMS counter range
             std::vector<uint64_t> hist(kHistLen, 0ULL);
+            std::vector<uint64_t> backwards(kHistLen, 0ULL);
             uint64_t words = 0;
-            std::vector<std::vector<uint64_t>> tl_hist((size_t)std::max(1, n_threads));
+            std::vector<std::vector<uint64_t>> tl_hist((size_t)std::max(1, n_threads)), tl_backwards((size_t)std::max(1, n_threads));
             #pragma omp parallel num_threads(n_threads) reduction(+ : words)
             {
                 const int tid = omp_get_thread_num();
                 auto& lh = tl_hist[(size_t)tid];
+                auto& lb = tl_backwards[(size_t)tid];
                 lh.assign(kHistLen, 0ULL);
+                lb.assign(kHistLen, 0ULL);
+                std::vector<uint64_t> own; // words of the read
                 carina::RLESeq rle;
                 #pragma omp for schedule(dynamic, 16)
                 for (uint32_t rid = 0; rid < N; rid += step) {
                     if (skip_mask && (*skip_mask)[rid]) continue;
                     if (store.meta[rid].rle_len < (uint32_t)K) continue;
                     store.decode_rle(rid, rle);
+                    own.clear();
                     sampled_words(rle.bases, [&](const Word& item) {
-                        uint16_t c = cms.query(item.hash);
                         ++words;
-                        if (c >= 2u) lh[c]++;
+                        ++lh[cms.query(item.hash)];
+                        own.push_back(item.hash);
                     });
+                    std::sort(own.begin(), own.end());
+                    std::reverse(rle.bases.begin(), rle.bases.end());
+                    sampled_words(rle.bases, [&](const Word& item) { if (!std::binary_search(own.begin(), own.end(), item.hash)) ++lb[cms.query(item.hash)]; });
                 }
             }
             uint64_t tot_ge2 = 0;
-            for (const auto& lh : tl_hist) {
-                if (lh.empty()) continue;
-                for (size_t c = 2; c < kHistLen; ++c) {
-                    hist[c] += lh[c];
-                }
+            for (const auto& [from, to] : {std::pair(&tl_hist, &hist), std::pair(&tl_backwards, &backwards)}) {
+                for (const auto& l : *from) for (size_t c = 0; c < l.size(); ++c) (*to)[c] += l[c];
             }
-            for (size_t c = 2; c < kHistLen; ++c) tot_ge2 += hist[c];
+            const double all_backwards = (double)std::max<uint64_t>(1ULL, std::accumulate(backwards.begin(), backwards.end(), uint64_t{0}));
+            for (const double in_all = (double)words / all_backwards; (size_t)min_tier0 + 1 < kHistLen && hist[min_tier0] > 0 && (double)hist[min_tier0] <= 2.0 * in_all * (double)backwards[min_tier0]; ) ++min_tier0;
+            // Of these, only a word that nobody else has read can be met by chance: if T of the W words are truly read again, and a share F of
+            // the backward ones is met, H = T + (W - T) F words are.
+            const double met = (double)std::accumulate(hist.begin() + min_tier0, hist.end(), uint64_t{0});
+            const double missed_backwards = std::max(1.0, all_backwards - (double)std::accumulate(backwards.begin() + min_tier0, backwards.end(), uint64_t{0})) / all_backwards; // 1 - F
+            const double not_again = std::clamp(((double)words - met) / missed_backwards, 0.0, (double)words); // W - T
+            for (size_t c = min_tier0; c < kHistLen; ++c) hist[c] -= std::min(hist[c], (uint64_t)std::llround((double)backwards[c] * not_again / all_backwards));
+            for (size_t c = min_tier0; c < kHistLen; ++c) tot_ge2 += hist[c];
             seen_again = (double)(tot_ge2 + 1) / (double)(words + 2);
             med_occ = 20;
             if (tot_ge2 > 0) {
                 uint64_t acc = 0;
                 uint64_t half = tot_ge2 / 2ULL;
-                for (size_t c = 2; c < kHistLen; ++c) {
+                for (size_t c = min_tier0; c < kHistLen; ++c) {
                     acc += hist[c];
                     if (acc >= half) {
                         med_occ = std::max<uint64_t>(4ULL, (uint64_t)c);
@@ -763,6 +827,7 @@ public:
             // while cleanly demoting >=4-copy segdups and satellites to tier 1).
             uint64_t t0_hi = med_occ * 3ULL + (uint64_t)std::ceil(4.0 * std::sqrt((double)med_occ));
             tier0_max = (uint16_t)std::min<uint64_t>(60000ULL, std::max<uint64_t>(24ULL, t0_hi));
+            min_tier0 = std::min(min_tier0, tier0_max);
             if (store.is_streaming()) store.release_page_cache();
             carina::trim_heap();
             // Monotone posting-list cap: retain all postings up to soft_keep (2x med_occ, matching max_nbs),
@@ -832,6 +897,7 @@ public:
                 store.decode_rle(rid, rle);
                 extract_minimizers(rle.bases, mins);
                 for (const auto& m : mins) {
+                    if (m.tier == 2u) continue; // no other read has it, or only by chance
                     int s = shard_of_hash(m.hash);
                     local_bufs[s].push_back({m.key, pack_val(rid, m.ori, m.pos)});
                     if (local_bufs[s].size() >= kFlushBuf) flush_shard(s);
@@ -854,8 +920,7 @@ public:
         if (store.is_streaming()) store.release_page_cache();
         size_t longest = 0;
         for (const auto& m : store.meta) longest = std::max(longest, (size_t)m.rle_len);
-        const size_t est_kept = (size_t)((double)total_raw_seeds * std::min(1.0, seen_again * 1.05) + 65536.0);
-        postings.reserve(std::min<size_t>((size_t)total_raw_seeds, est_kept), store.size(), longest);
+        postings.reserve((size_t)total_raw_seeds, store.size(), longest);
         std::vector<RawRec> buf, sorted_buf;
         constexpr uint64_t kMinLowCopyOcc = 4ULL; // ignore occ=2..3 shared random error k-mers on ultra-deep replicons
         constexpr uint64_t kLowCopyFracDen = 16ULL; // <1/16 (6.25%) solid occ>=4 low-copy seeds (ignores ~3% 1-SNP error cluster while protecting >=800 bp unique flanks)

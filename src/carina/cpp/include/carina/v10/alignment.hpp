@@ -368,18 +368,42 @@ static inline bool pol_align_rle_pair(
     const int m = (int)raw_anc.size();
     if (m < 2) return false;
 
-    // Exact zero-gap diagonal fast path when all anchors sit on d0 and base sequences match with total run-length loss < 2*(open+step) = 16!
+    // Exact zero-gap modal-diagonal fast path: even when tandem repeats generate off-diagonal seed pairs,
+    // if the modal diagonal d0 has 100% RLE base identity across the entire overlap with run-length loss < 2*(open+step),
+    // the zero-gap diagonal is provably the global Gotoh optimum!
     {
         const int Lu0 = (int)RU.bases.size(), Lv0 = (int)RV.bases.size();
-        const int32_t d0 = raw_anc[0].first - raw_anc[0].second;
+        int32_t d0 = raw_anc[0].first - raw_anc[0].second;
+        int32_t d0_u_min = raw_anc[0].first, d0_u_max = raw_anc[0].first;
         bool same_d = true;
         for (int i = 1; i < m; ++i) {
             if (raw_anc[i].first - raw_anc[i].second != d0) { same_d = false; break; }
+            d0_u_max = raw_anc[i].first;
         }
-        if (same_d) {
+        if (!same_d) {
+            auto& diag_s = sc.nw_dp;
+            diag_s.resize((size_t)m);
+            for (int i = 0; i < m; ++i) diag_s[(size_t)i] = raw_anc[(size_t)i].first - raw_anc[(size_t)i].second;
+            std::sort(diag_s.begin(), diag_s.end());
+            int best_cnt = 0;
+            for (int i = 0; i < m; ) {
+                int j = i + 1;
+                while (j < m && diag_s[(size_t)j] == diag_s[(size_t)i]) ++j;
+                if (j - i > best_cnt) { best_cnt = j - i; d0 = diag_s[(size_t)i]; }
+                i = j;
+            }
+            d0_u_min = INT32_MAX; d0_u_max = INT32_MIN;
+            for (int i = 0; i < m; ++i) {
+                if (raw_anc[(size_t)i].first - raw_anc[(size_t)i].second == d0) {
+                    d0_u_min = std::min(d0_u_min, raw_anc[(size_t)i].first);
+                    d0_u_max = std::max(d0_u_max, raw_anc[(size_t)i].first);
+                }
+            }
+        }
+        if (d0_u_min <= d0_u_max) {
             const int u0 = std::max(0, (int)d0), v0 = u0 - (int)d0;
             const int ovl = std::min(Lu0 - u0, Lv0 - v0);
-            if (ovl >= min_ovl_rle && (raw_anc.back().first - raw_anc.front().first + K_seed) >= min_ovl_rle / 2 &&
+            if (ovl >= min_ovl_rle && (d0_u_max - d0_u_min + K_seed) >= min_ovl_rle / 2 &&
                 std::memcmp(RU.bases.data() + u0, RV.bases.data() + v0, (size_t)ovl) == 0) {
                 constexpr int kTwoGapThresh = 2 * ((PolGotohScratch::GE - PolGotohScratch::GO) + (2 - PolGotohScratch::GE));
                 int rloss = 0;
@@ -409,8 +433,13 @@ static inline bool pol_align_rle_pair(
     int best_i = 0;
     for (int i = 0; i < m; ++i) {
         const int ui = raw_anc[i].first, vi = raw_anc[i].second;
-        const int look = std::max(0, i - 32);
-        for (int j = i - 1; j >= look; --j) {
+        const int cap = std::max(0, i - 256);
+        int distinct_u = 0, prev_u = ui;
+        for (int j = i - 1; j >= cap; --j) {
+            if (raw_anc[j].first != prev_u) {
+                if (++distinct_u > 32) break;
+                prev_u = raw_anc[j].first;
+            }
             // A predecessor can add at most one seed. Ties keep the
             // more recent anchor, so no earlier index can improve this.
             if (sc.dp[i] - std::max(1, K_seed) >= prefix[j]) break;
@@ -419,8 +448,11 @@ static inline bool pol_align_rle_pair(
             if (du <= 0 || dv <= 0 || du > 3500 || dv > 3500) continue;
             const int dd = std::abs(du - dv);
             if (dd > std::max(32, (int)(0.16 * std::max(du, dv)) + 16)) continue;
-            const int gain = std::min({K_seed, du, dv}) - dd / 4;
-            const int cand = sc.dp[j] + std::max(1, gain);
+            constexpr int kMatchSc = 4;
+            constexpr int kGapOpen = PolGotohScratch::GE - PolGotohScratch::GO;
+            constexpr int kGapStep = -PolGotohScratch::GE;
+            const int gap_pen = (dd == 0) ? 0 : (kGapOpen + kGapStep * dd + kMatchSc - 1) / kMatchSc;
+            const int cand = sc.dp[j] + std::min({K_seed, du, dv}) - gap_pen;
             if (cand > sc.dp[i]) { sc.dp[i] = cand; sc.prev[i] = j; }
         }
         if (sc.dp[i] > sc.dp[best_i]) best_i = i;
@@ -430,6 +462,44 @@ static inline bool pol_align_rle_pair(
     sc.chain.clear();
     for (int cur = best_i; cur >= 0; cur = sc.prev[cur]) sc.chain.push_back(raw_anc[cur]);
     std::reverse(sc.chain.begin(), sc.chain.end());
+    if (sc.chain.size() < 2) return false;
+
+    // Exact non-monotone diagonal zig-zag unpinning: if a local interior subpath chain[a..b] steps strictly off
+    // the [da, db] chord (sum |dd_t| > |d_b - d_a|, e.g. off-diagonal tandem-repeat seeds) within pol_banded_gotoh_rl's
+    // exact window, unpinning the interior anchors guarantees Gotoh score >= the pinned zig-zag!
+    // Only where a seed of the one has several places on the other between a and b: elsewhere these anchors are what any good alignment has.
+    auto& twice = sc.nw_dp;
+    twice.clear();
+    for (int i = 1; i < m; ++i) if (raw_anc[(size_t)i].first == raw_anc[(size_t)i - 1].first && (twice.empty() || twice.back() != raw_anc[(size_t)i].first)) twice.push_back(raw_anc[(size_t)i].first);
+    if (sc.chain.size() >= 3u && !twice.empty()) {
+        size_t w = 0, next = 0;
+        for (size_t a = 0; a < sc.chain.size(); ) {
+            sc.chain[w++] = sc.chain[a];
+            const int32_t ua = sc.chain[a].first, va = sc.chain[a].second, da = ua - va;
+            size_t jump_b = a + 1u;
+            while (next < twice.size() && twice[next] <= ua) ++next;
+            if (next == twice.size() || twice[next] - ua > 640) { a = jump_b; continue; }
+            int64_t path_tv = 0;
+            int32_t prev_d = da;
+            for (size_t b = a + 1u; b < sc.chain.size(); ++b) {
+                const int32_t ub = sc.chain[b].first, vb = sc.chain[b].second, db = ub - vb;
+                if (ub - ua > 640 || vb - va > 640) break;
+                path_tv += std::abs((int64_t)db - (int64_t)prev_d);
+                prev_d = db;
+                if (b >= a + 2u && twice[next] < ub && std::abs(db - da) <= 180 && path_tv > std::abs((int64_t)db - (int64_t)da)) {
+                    bool all_off_chord = true;
+                    const int32_t d_lo = std::min(da, db), d_hi = std::max(da, db);
+                    for (size_t c = a + 1u; c < b; ++c) {
+                        const int32_t dc = sc.chain[c].first - sc.chain[c].second;
+                        if (dc >= d_lo && dc <= d_hi) { all_off_chord = false; break; }
+                    }
+                    if (all_off_chord) jump_b = b;
+                }
+            }
+            a = jump_b;
+        }
+        sc.chain.resize(w);
+    }
     if (sc.chain.size() < 2) return false;
 
     const int Lu = (int)RU.bases.size(), Lv = (int)RV.bases.size();

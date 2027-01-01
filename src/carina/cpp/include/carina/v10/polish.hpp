@@ -364,7 +364,7 @@ static inline uint64_t polish_contigs(
     constexpr uint32_t kEnough = kConsensus * kWUnit;  // so many reads at least must show a change
     constexpr uint8_t kConfirmed = 2u;                 // a read, and another one that confirms it: so many must show the end of a contig
 
-    const HpcSeedParams sp = calibrate_hpc_seed(tot_c_rle * 20ULL, emp_eps_hpc, 51);
+    const HpcSeedParams sp = calibrate_hpc_seed(tot_c_rle * 20ULL, emp_eps_hpc, 51, WordChance(), tot_c_rle);
     uint64_t n_keys = 0;
     const bool spill_pol = (!tmp_dir.empty() && raw_store.total_raw_bases >= (32ULL << 30) && n_tiles >= 512u);
     auto pol_shard_of = [&](size_t tile) noexcept -> size_t {
@@ -849,7 +849,10 @@ static inline uint64_t polish_contigs(
     settle_on_shown_versions(contigs, kinds, contig_hap, n_threads, contig_flipped, tmp_dir);
     std::vector<const carina_ext::PackedReadStore*> witnesses;
     for (const ReadKind& kind : kinds) witnesses.push_back(kind.reads);
-    const ReadSupport support = count_read_kmers(witnesses, assembled_bp, emp_eps_hpc, n_threads);
+    ReadSupport support = count_read_kmers(witnesses, assembled_bp, emp_eps_hpc, n_threads);
+    uint64_t witnessed = 0;
+    for (const auto* reads : witnesses) witnessed += reads->total_raw_bases;
+    support.expect((double)witnessed / (double)std::max<uint64_t>(1ULL, assembled_bp), right_words(contigs, witnesses, n_threads));
     const int32_t anchored = settle_on_likeliest_reads(contigs, raw_store, contig_hap, support, emp_eps_hpc, n_threads, contig_flipped);
     all_trim += cut_unconfirmed_ends(contigs, support, anchored, n_threads, contig_flipped);
 

@@ -233,6 +233,8 @@ inline void each_unconfirmed(std::string_view s, const ReadSupport& support, con
 // Stretches of contig covered by words that no second read contains, in whole run-length tokens. Two of them are one
 // place unless reads can be anchored in between, that is unless `min_between` tokens lie there. Places at a contig end
 // have no far side; they go to `at_ends` and reach to the end. `share`: of all words of the contigs, those that are not confirmed.
+// There are none if most of these words are to be expected in contigs without an error: where reads err at one base in seven hardly any of
+// their words is right, and that nobody else has a word says nothing.
 template <typename ContigT>
 inline std::vector<UnconfirmedPlace> find_unconfirmed_places(const std::vector<ContigT>& contigs, const ReadSupport& support, int32_t min_between, [[maybe_unused]] int n_threads, double& share, std::vector<UnconfirmedPlace>* at_ends = nullptr) {
     constexpr int kK = kWitness;
@@ -253,6 +255,7 @@ inline std::vector<UnconfirmedPlace> find_unconfirmed_places(const std::vector<C
         });
     }
     share = (double)(unconfirmed + 1) / (double)(words + 2);
+    if (2.0 * support.by_chance >= share) return {};
     std::vector<std::vector<UnconfirmedPlace>> per((size_t)contigs.size());
     for (const auto& piece : pieces) for (const auto& [beg, end] : piece.found) {
         auto& out = per[piece.cid];
@@ -360,7 +363,7 @@ inline ReadConsensusStats settle_once(
         if (!dirty_ctg || (*dirty_ctg)[c]) rle[c] = carina::rle_encode(contigs[c].seq);
         total += rle[c].bases.size();
     }
-    const HpcSeedParams sp = calibrate_hpc_seed(total * 20ULL, eps_hpc, 31);
+    const HpcSeedParams sp = calibrate_hpc_seed(total * 20ULL, eps_hpc, 31, WordChance(), total);
     // Every window of W + K tokens holds a seed; a piece of contig is anchored by two.
     st.anchored = 2 * (sp.W + sp.K);
     double share = 0.0;
@@ -397,6 +400,79 @@ inline ReadConsensusStats settle_once(
         });
     }
     open.clear();
+    // Symmetrically widen any unconfirmed place whose flanking sp.K-mers repeat locally (tandem STR/VNTR)
+    // outward to locally unique flanking anchors (bounded by half the median read RLE length so reads still
+    // span the widened place cleanly). Eliminates both repeat-copy alignment slip and the dv >= 0 contraction veto.
+    if (!places.empty() && !raw_store.meta.empty()) {
+        std::vector<int32_t> rlens;
+        const size_t step = std::max<size_t>(1u, raw_store.meta.size() / 4096u);
+        rlens.reserve(std::min<size_t>(raw_store.meta.size(), 4096u));
+        for (size_t ri = 0; ri < raw_store.meta.size(); ri += step) {
+            if (raw_store.meta[ri].rle_len >= 200u) rlens.push_back((int32_t)raw_store.meta[ri].rle_len);
+        }
+        int32_t max_span = 0;
+        if (!rlens.empty()) {
+            const size_t mid = rlens.size() / 2u;
+            std::nth_element(rlens.begin(), rlens.begin() + (std::ptrdiff_t)mid, rlens.end());
+            max_span = rlens[mid] / 2;
+        }
+        if (max_span > sp.K + 2 * st.anchored) {
+            auto canon_rle_kmer = [&](const std::string& b, int32_t pos, int K) -> uint64_t {
+                uint64_t kf = 0, kr = 0;
+                for (int t = 0; t < K; ++t) {
+                    const uint64_t x = (uint64_t)carina::base2code(b[(size_t)(pos + t)]) & 3ULL;
+                    kf = (kf << 2) | x;
+                    kr = (kr >> 2) | ((3ULL - x) << (2 * (K - 1)));
+                }
+                return mix64_pol(std::min(kf, kr));
+            };
+            const int Kloc = std::min(sp.K, 31);
+            // Expand each place symmetrically on its contig, then merge any newly adjacent places (< st.anchored).
+            for (auto& up : places) {
+                const auto& R = rle[up.cid];
+                const int32_t Lc = (int32_t)R.bases.size();
+                if (up.end - up.beg >= max_span || Lc < 2 * st.anchored + Kloc) continue;
+                const int32_t win_lo = std::max(0, up.beg - max_span);
+                const int32_t win_hi = std::min(Lc, up.end + max_span);
+                if (win_hi - win_lo < Kloc) continue;
+                std::vector<uint64_t> kh;
+                kh.reserve((size_t)(win_hi - win_lo - Kloc + 1));
+                for (int32_t pos = win_lo; pos + Kloc <= win_hi; ++pos) kh.push_back(canon_rle_kmer(R.bases, pos, Kloc));
+                std::sort(kh.begin(), kh.end());
+                auto is_local_repeat = [&](int32_t pos) -> bool {
+                    if (pos < win_lo || pos + Kloc > win_hi) return false;
+                    const uint64_t h = canon_rle_kmer(R.bases, pos, Kloc);
+                    const auto it = std::lower_bound(kh.begin(), kh.end(), h);
+                    return it != kh.end() && (it + 1) != kh.end() && *it == h && *(it + 1) == h;
+                };
+                int32_t nb = up.beg, ne = up.end;
+                while (nb > st.anchored && is_local_repeat(nb - Kloc) && (ne - (nb - 1)) <= max_span) --nb;
+                while (ne + st.anchored < Lc && is_local_repeat(ne) && ((ne + 1) - nb) <= max_span) ++ne;
+                // Only commit symmetric expansion when BOTH sides land on locally unique flanks (or within max_span)!
+                if (nb < up.beg || ne > up.end) {
+                    const bool left_ok = (nb == up.beg) || !is_local_repeat(nb - Kloc);
+                    const bool right_ok = (ne == up.end) || !is_local_repeat(ne);
+                    if (left_ok && right_ok && (ne - nb) <= max_span) {
+                        for (int32_t t = up.beg; t > nb; --t) up.raw_beg -= (int64_t)R.runs[(size_t)(t - 1)];
+                        for (int32_t t = up.end; t < ne; ++t) up.raw_end += (int64_t)R.runs[(size_t)t];
+                        up.beg = nb;
+                        up.end = ne;
+                    }
+                }
+            }
+            // Merge any places on the same contig that now sit within < st.anchored tokens after repeat widening.
+            size_t wp = 0;
+            for (size_t k = 1; k < places.size(); ++k) {
+                if (places[k].cid == places[wp].cid && places[k].beg - places[wp].end < st.anchored) {
+                    places[wp].end = std::max(places[wp].end, places[k].end);
+                    places[wp].raw_end = std::max(places[wp].raw_end, places[k].raw_end);
+                } else {
+                    places[++wp] = places[k];
+                }
+            }
+            places.resize(wp + 1u);
+        }
+    }
     st.n_places = places.size();
     if (places.empty()) return st;
     std::vector<uint32_t> first(C + 1, 0u); // places of contig c: [first[c], first[c + 1])
@@ -594,19 +670,33 @@ inline ReadConsensusStats settle_once(
                 return (uint32_t)(std::partition_point(places.begin() + first[cid], places.begin() + first[cid + 1], [&](const UnconfirmedPlace& p) { return p.end <= pos; }) - places.begin());
             };
             for (size_t i = 0; i + 1 < cand.size(); ) {
-                auto &a = cand[i], &b = cand[i + 1];
-                bool join = false;
-                if (a.cid == b.cid && a.rc == b.rc && a.hi.second < b.lo.second) {
-                    const uint32_t p = place_after(a.cid, a.hi.first);
-                    join = p < first[a.cid + 1] && a.hi.first < places[p].end && b.lo.first + sp.K > places[p].beg && b.lo.first > a.hi.first
-                        && b.lo.first - a.hi.first < L;
+                auto& a = cand[i];
+                const uint32_t p = place_after(a.cid, a.hi.first);
+                size_t best_j = cand.size();
+                if (p < first[a.cid + 1] && a.hi.first < places[p].end) {
+                    const int64_t da = (int64_t)a.hi.first - (int64_t)a.hi.second;
+                    uint64_t best_w = 0;
+                    int64_t best_dd = INT64_MAX;
+                    for (size_t j = i + 1; j < cand.size(); ++j) {
+                        const auto& b = cand[j];
+                        if (b.cid != a.cid || b.rc != a.rc) break;
+                        if (a.hi.second >= b.lo.second || b.lo.first <= a.hi.first) continue;
+                        if (b.lo.first + sp.K <= places[p].beg || b.lo.first - a.hi.first >= L) continue;
+                        const int64_t dd = std::abs(((int64_t)b.lo.first - (int64_t)b.lo.second) - da);
+                        if (b.weight > best_w || (b.weight == best_w && dd < best_dd)) {
+                            best_w = b.weight;
+                            best_dd = dd;
+                            best_j = j;
+                        }
+                    }
                 }
-                if (!join) { ++i; continue; }
+                if (best_j == cand.size()) { ++i; continue; }
+                auto& b = cand[best_j];
                 a.weight += b.weight;
                 a.hi = b.hi;
                 a.extra.emplace_back(b.start, b.end);
                 a.extra.insert(a.extra.end(), b.extra.begin(), b.extra.end());
-                cand.erase(cand.begin() + (std::ptrdiff_t)i + 1);
+                cand.erase(cand.begin() + (std::ptrdiff_t)best_j);
             }
             std::sort(cand.begin(), cand.end(), [](const Hits& a, const Hits& b) { return a.weight != b.weight ? a.weight > b.weight : std::tie(a.cid, a.rc, a.lo) < std::tie(b.cid, b.rc, b.lo); });
             if (cand.size() > 8) cand.resize(8);
@@ -1158,7 +1248,7 @@ inline int32_t settle_on_likeliest_reads(
     }
     std::cerr << "[CARINA-EXT-POL] Likeliest reads in " << std::fixed << std::setprecision(2)
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << "s | unconfirmed places=" << n_places
-              << " spanned=" << n_spanned << " replaced=" << n_changed << " span_changed=" << bases << " passes=" << passes << "\n";
+              << " (words not confirmed: " << std::scientific << std::setprecision(1) << unconfirmed << ", by chance " << support.by_chance << std::fixed << ") spanned=" << n_spanned << " replaced=" << n_changed << " span_changed=" << bases << " passes=" << passes << "\n";
     return anchored;
 }
 } // namespace carina::v10

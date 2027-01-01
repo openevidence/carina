@@ -45,7 +45,7 @@ struct ReadKind {
     bool is_short = false;
     int shortest(uint32_t rle_len) const { return is_short ? (int)(2u * rle_len / 3u) : 300; }
     HpcSeedParams seeds(uint64_t contig_runs) const {
-        HpcSeedParams sp = calibrate_hpc_seed(contig_runs * 20ULL, eps_hpc, 31);
+        HpcSeedParams sp = calibrate_hpc_seed(contig_runs * 20ULL, eps_hpc, 31, WordChance(), contig_runs);
         if (is_short) sp.W = std::min(sp.W, 17); // several in every read
         return sp;
     }
@@ -327,13 +327,24 @@ public:
             for (size_t b = 0; b < kDetBlocks; ++b) std::sort(dvs[b].begin(), dvs[b].end(), cmp_d);
         }
         std::vector<ReadErrors::Counts> counts(kDetBlocks);
+        // Every version that reads of a kind show at a place, once: put(version, plus, minus).
+        auto each_version = [&](const Place& at, const std::vector<std::string>& rc_vers, size_t kind, std::vector<uint32_t>& mark, uint32_t stamp, const Around& plus, const Around& minus, ReadErrors::Scratch& wp, ReadErrors::Scratch& wm, const auto& put) {
+            Asked some;
+            for (const MolObs& o : at.mol_obs) {
+                if (o.kind != kind || mark[o.version] == stamp) continue;
+                mark[o.version] = stamp;
+                some.add(o.version, o.kind, at.versions[o.version], &rc_vers[o.version]);
+                if (some.full()) some.work_out(errors, plus, minus, wp, wm, put);
+            }
+            some.work_out(errors, plus, minus, wp, wm, put);
+        };
         auto learn = [&](bool by_context, bool strand_specific) {
             for (size_t kind = 0; kind < kinds.size(); ++kind) {
                 const Elsewhere& there = kinds[kind];
                 const size_t np_tot = places.size();
                 #pragma omp parallel num_threads(n_threads)
                 {
-                    ReadErrors::Scratch w;
+                    ReadErrors::Scratch w, wm;
                     std::vector<double> lp_v, lm_v, rp_v, rm_v;
                     std::vector<uint32_t> ver_mark;
                     uint32_t stamp = 0;
@@ -419,16 +430,12 @@ public:
                                 if (lp_v.size() < V) { lp_v.resize(V); lm_v.resize(V); rp_v.resize(V); rm_v.resize(V); ver_mark.resize(V, 0u); }
                                 if (++stamp == 0u) { std::fill(ver_mark.begin(), ver_mark.end(), 0u); stamp = 1u; }
                                 double all_p = 0.0, all_m = 0.0;
+                                right_p.prepare(w);
+                                right_m.prepare(wm);
+                                each_version(at, rc_vers, kind, ver_mark, stamp, right_p, right_m, w, wm, [&](size_t v, double lp, double lm) { lp_v[v] = lp; lm_v[v] = lm; rp_v[v] = 0.0; rm_v[v] = 0.0; });
                                 for (const MolObs& o : at.mol_obs) {
                                     if (o.kind != kind) continue;
                                     const size_t v = o.version;
-                                    if (ver_mark[v] != stamp) {
-                                        ver_mark[v] = stamp;
-                                        lp_v[v] = right_p.show(errors[kind], at.versions[v], w);
-                                        lm_v[v] = right_m.show(errors[kind], rc_vers[v], w);
-                                        rp_v[v] = 0.0;
-                                        rm_v[v] = 0.0;
-                                    }
                                     const double lp = lp_v[v], lm = lm_v[v];
                                     const double loo = std::clamp(mol_llr[o.mol_id] - o.weight() * (lp - lm), -30.0, 30.0);
                                     const double pi_p = 1.0 / (1.0 + std::exp(-loo));
@@ -475,7 +482,7 @@ public:
                 const Elsewhere& there = kinds[kind];
                 #pragma omp parallel num_threads(n_threads)
                 {
-                    ReadErrors::Scratch w;
+                    ReadErrors::Scratch w, wm;
                     auto& loc = tl_d[(size_t)omp_get_thread_num()];
                     #pragma omp for schedule(dynamic, 1) nowait
                     for (size_t k = 0; k < there.differences.size(); ++k) {
@@ -520,15 +527,12 @@ public:
                         const size_t V = at.versions.size();
                         if (dv.size() < V) { dv.resize(V); ver_mark.resize(V, 0u); }
                         if (++stamp == 0u) { std::fill(ver_mark.begin(), ver_mark.end(), 0u); stamp = 1u; }
+                        right_p.prepare(w);
+                        right_m.prepare(wm);
+                        each_version(at, rc_vers, kind, ver_mark, stamp, right_p, right_m, w, wm, [&](size_t v, double lp, double lm) { dv[v] = (float)(lp - lm); });
                         for (const MolObs& o : at.mol_obs) {
                             if (o.kind != kind) continue;
                             const size_t v = o.version;
-                            if (ver_mark[v] != stamp) {
-                                ver_mark[v] = stamp;
-                                const double lp = right_p.show(errors[kind], at.versions[v], w);
-                                const double lm = right_m.show(errors[kind], rc_vers[v], w);
-                                dv[v] = (float)(lp - lm);
-                            }
                             if (dv[v] != 0.0f) loc.push_back({o.mol_id, (float)o.weight() * dv[v]});
                         }
                     }
@@ -752,14 +756,19 @@ public:
             errors_frozen = true;
         };
 
-        auto eval_frozen_slot = [&](size_t p, size_t ci, size_t ui, const Around& hp, const Around& hm, ReadErrors::Scratch& wp, ReadErrors::Scratch& wm) {
+        // The versions that reads show, from the given ones on, if place p were its ci-th candidate: as many as are worked out at once.
+        auto eval_frozen_slots = [&](size_t p, size_t ci, size_t n, const auto& slot_of, const Around& hp, const Around& hm, ReadErrors::Scratch& wp, ReadErrors::Scratch& wm) {
             const Place& at = places[p];
-            const size_t U = p_obs_keys[p].size(), idx = tbl_off[p] + ci * U + ui;
-            if (!std::isnan(tbl_lp[idx])) return;
-            const uint32_t kv = p_obs_keys[p][ui];
-            const size_t k = (size_t)(kv >> 24), v = (size_t)(kv & 0xFFFFFFu);
-            tbl_lp[idx] = (float)hp.show(errors[k], at.versions[v], wp, nullptr, 1.0, true);
-            tbl_lm[idx] = (float)hm.show(errors[k], all_rc_vers[p][v], wm, nullptr, 1.0, true);
+            const size_t base = tbl_off[p] + ci * p_obs_keys[p].size();
+            Asked some;
+            for (size_t i = 0; i < n && !some.full(); ++i) {
+                const size_t idx = base + slot_of(i);
+                if (!std::isnan(tbl_lp[idx])) continue;
+                tbl_lp[idx] = 0.0f; // it is asked for
+                const uint32_t kv = p_obs_keys[p][slot_of(i)];
+                some.add(idx, kv >> 24, at.versions[kv & 0xFFFFFFu], &all_rc_vers[p][kv & 0xFFFFFFu]);
+            }
+            some.work_out(errors, hp, hm, wp, wm, [&](size_t idx, double lp, double lm) { tbl_lp[idx] = (float)lp; tbl_lm[idx] = (float)lm; });
         };
 
         auto run_frozen_round = [&]() -> size_t {
@@ -779,19 +788,12 @@ public:
                     const size_t ci_cur = (size_t)(std::find(ord.begin(), ord.end(), (uint32_t)at.right) - ord.begin());
                     if (ci_cur >= ord.size()) continue;
                     const size_t U = ukeys.size(), base = tbl_off[p] + ci_cur * U;
-                    if (std::isnan(tbl_lp[base])) {
+                    size_t from = 0;
+                    while (from < U && !std::isnan(tbl_lp[base + from])) ++from;
+                    if (from < U) {
                         const Around hp(at, at.versions[ord[ci_cur]], false), hm(at, at.versions[ord[ci_cur]], true);
                         hp.prepare(wp); hm.prepare(wm);
-                        for (size_t ui = 0; ui < U; ++ui) eval_frozen_slot(p, ci_cur, ui, hp, hm, wp, wm);
-                    } else {
-                        for (size_t ui = 0; ui < U; ++ui) {
-                            if (std::isnan(tbl_lp[base + ui])) {
-                                const Around hp(at, at.versions[ord[ci_cur]], false), hm(at, at.versions[ord[ci_cur]], true);
-                                hp.prepare(wp); hm.prepare(wm);
-                                for (size_t uj = ui; uj < U; ++uj) eval_frozen_slot(p, ci_cur, uj, hp, hm, wp, wm);
-                                break;
-                            }
-                        }
+                        for (; from < U; ++from) if (std::isnan(tbl_lp[base + from])) eval_frozen_slots(p, ci_cur, U - from, [&](size_t i) { return from + i; }, hp, hm, wp, wm);
                     }
                     const auto& slots = p_obs_slot[p];
                     for (size_t oi = 0; oi < at.mol_obs.size(); ++oi) {
@@ -833,10 +835,7 @@ public:
                             const Around here(at, at.versions[ord[c]], false);
                             here.prepare(wp);
                             odds[c] = std::log(c == 0 ? 1.0 - chg : chg / (double)std::max<size_t>(1, ord.size() - 1));
-                            for (const Shown& r : at.shown) {
-                                if (odds[c] < most - 40.0) break;
-                                odds[c] += r.reads * here.show(errors[r.kind], at.versions[r.version], wp, nullptr, 1.0, true);
-                            }
+                            here.add_shown(errors, at, wp, most - 40.0, odds[c]);
                             most = std::max(most, odds[c]);
                         }
                     } else {
@@ -856,7 +855,7 @@ public:
                                 const size_t sl = (size_t)slots[oi];
                                 if (std::isnan(tbl_lp[c_base + sl])) {
                                     if (!prep_c) { hp_c.prepare(wp); hm_c.prepare(wm); prep_c = true; }
-                                    eval_frozen_slot(p, c, sl, hp_c, hm_c, wp, wm);
+                                    eval_frozen_slots(p, c, slots.size() - oi, [&](size_t i) { return (size_t)slots[oi + i]; }, hp_c, hm_c, wp, wm);
                                 }
                                 const double lp = (double)tbl_lp[c_base + sl], lm = (double)tbl_lm[c_base + sl];
                                 const double ow = o.weight();
@@ -955,7 +954,53 @@ private:
         // ln of the probability that a read from here shows `v`, or a stray one. `counts`: the errors expected in so many reads are added.
         void prepare(ReadErrors::Scratch& w) const { ReadErrors::prepare_contexts(t, beg, size, w); }
         double show(const ReadErrors& errors, const std::string& v, ReadErrors::Scratch& w, ReadErrors::Counts* counts = nullptr, double reads = 1.0, bool ctx_ready = false) const {
-            return errors.show(t, beg, size, v, w, std::log(kStray) - std::log(4.0) * (double)v.size(), counts, reads, ctx_ready);
+            return errors.show(t, beg, size, v, w, stray(v), counts, reads, ctx_ready);
+        }
+        // The same for several versions, each shown by reads of its kind. The contexts are prepared.
+        void show_all(const std::vector<ReadErrors>& errors, const std::string* const* v, const uint32_t* kinds, size_t versions, ReadErrors::Scratch& w, double* shown) const {
+            for (uint32_t kind = 0; kind < errors.size(); ++kind) for (size_t i = 0; i < versions; ) {
+                std::array<const std::string*, ReadErrors::kAtOnce> of{};
+                std::array<double, ReadErrors::kAtOnce> strays{}, out{};
+                std::array<size_t, ReadErrors::kAtOnce> to{};
+                size_t n = 0;
+                for (; i < versions && n < of.size(); ++i) if (kinds[i] == kind) { of[n] = v[i]; strays[n] = stray(*v[i]); to[n++] = i; }
+                if (n > 0) errors[kind].show_all(t, beg, size, of.data(), n, w, strays.data(), out.data());
+                for (size_t k = 0; k < n; ++k) shown[to[k]] = out[k];
+            }
+        }
+        // Adds what all reads of a place say, or until the sum is less than `least`.
+        void add_shown(const std::vector<ReadErrors>& errors, const Place& at, ReadErrors::Scratch& w, double least, double& sum) const {
+            std::array<const std::string*, ReadErrors::kAtOnce> v{};
+            std::array<uint32_t, ReadErrors::kAtOnce> kind{};
+            std::array<double, ReadErrors::kAtOnce> of{};
+            for (size_t i = 0; i < at.shown.size() && !(sum < least); ++i) {
+                const size_t k = i % v.size();
+                if (k == 0) {
+                    size_t n = 0;
+                    for (; n < v.size() && i + n < at.shown.size(); ++n) { v[n] = &at.versions[at.shown[i + n].version]; kind[n] = at.shown[i + n].kind; }
+                    show_all(errors, v.data(), kind.data(), n, w, of.data());
+                }
+                sum += at.shown[i].reads * of[k];
+            }
+        }
+        static double stray(const std::string& v) { return std::log(kStray) - std::log(4.0) * (double)v.size(); }
+    };
+
+    // Versions that are asked for one by one are worked out with those that will be asked for next.
+    struct Asked {
+        std::array<const std::string*, ReadErrors::kAtOnce> plus{}, minus{};
+        std::array<uint32_t, ReadErrors::kAtOnce> kind{};
+        std::array<size_t, ReadErrors::kAtOnce> at{};
+        std::array<double, ReadErrors::kAtOnce> of_plus{}, of_minus{};
+        size_t n = 0;
+        bool full() const { return n == at.size(); }
+        void add(size_t where, uint32_t k, const std::string& p, const std::string* m = nullptr) { at[n] = where; kind[n] = k; plus[n] = &p; minus[n++] = m; }
+        // On either strand; put(where, plus, minus). The contexts are prepared.
+        template <class Put> void work_out(const std::vector<ReadErrors>& errors, const Around& p, const Around& m, ReadErrors::Scratch& wp, ReadErrors::Scratch& wm, const Put& put) {
+            p.show_all(errors, plus.data(), kind.data(), n, wp, of_plus.data());
+            m.show_all(errors, minus.data(), kind.data(), n, wm, of_minus.data());
+            for (size_t i = 0; i < n; ++i) put(at[i], of_plus[i], of_minus[i]);
+            n = 0;
         }
     };
 
@@ -1010,10 +1055,7 @@ private:
                         const Around here(at, at.versions[order[c]], false);
                         here.prepare(w);
                         odds[c] = std::log(c == 0 ? 1.0 - chg : chg / (double)std::max<size_t>(1, order.size() - 1));
-                        for (const Shown& r : at.shown) {
-                            if (odds[c] < most - 40.0) break;
-                            odds[c] += r.reads * here.show(errors[r.kind], at.versions[r.version], w, nullptr, 1.0, true);
-                        }
+                        here.add_shown(errors, at, w, most - 40.0, odds[c]);
                         most = std::max(most, odds[c]);
                     }
                 } else {
@@ -1046,14 +1088,22 @@ private:
                             if (++cand_stamp == 0u) { std::fill(cand_mark.begin(), cand_mark.end(), 0u); cand_stamp = 1u; }
                         }
                         odds[c] = std::log(c == 0 ? 1.0 - chg : chg / (double)std::max<size_t>(1, order.size() - 1));
-                        for (const MolObs& o : at.mol_obs) {
+                        auto work_out = [&](size_t from, const Around& plus, const Around& minus, ReadErrors::Scratch& sp, ReadErrors::Scratch& sm, std::vector<uint32_t>& mark, uint32_t stamp, std::vector<double>& lp_of, std::vector<double>& lm_of) {
+                            Asked some;
+                            for (size_t j = from; j < at.mol_obs.size() && !some.full(); ++j) {
+                                const MolObs& x = at.mol_obs[j];
+                                const size_t idx = (size_t)x.kind * V + (size_t)x.version;
+                                if (mark[idx] == stamp) continue;
+                                mark[idx] = stamp;
+                                some.add(idx, x.kind, at.versions[x.version], &rc_vers[x.version]);
+                            }
+                            some.work_out(errors, plus, minus, sp, sm, [&](size_t idx, double lp, double lm) { lp_of[idx] = lp; lm_of[idx] = lm; });
+                        };
+                        for (size_t oi = 0; oi < at.mol_obs.size(); ++oi) {
+                            const MolObs& o = at.mol_obs[oi];
                             if (odds[c] < most - 40.0) break;
                             const size_t idx = (size_t)o.kind * V + (size_t)o.version;
-                            if (cur_mark[idx] != cur_stamp) {
-                                cur_mark[idx] = cur_stamp;
-                                lp_cur[idx] = cur_p.show(errors[o.kind], at.versions[o.version], w, nullptr, 1.0, true);
-                                lm_cur[idx] = cur_m.show(errors[o.kind], rc_vers[o.version], wm, nullptr, 1.0, true);
-                            }
+                            if (cur_mark[idx] != cur_stamp) work_out(oi, cur_p, cur_m, w, wm, cur_mark, cur_stamp, lp_cur, lm_cur);
                             double lp, lm;
                             if (is_cur) {
                                 lp = lp_cur[idx];
@@ -1061,9 +1111,7 @@ private:
                             } else {
                                 if (cand_mark[idx] != cand_stamp) {
                                     if (!cand_prep) { here_p.prepare(whp); here_m.prepare(whm); cand_prep = true; }
-                                    cand_mark[idx] = cand_stamp;
-                                    lp_v[idx] = here_p.show(errors[o.kind], at.versions[o.version], whp, nullptr, 1.0, true);
-                                    lm_v[idx] = here_m.show(errors[o.kind], rc_vers[o.version], whm, nullptr, 1.0, true);
+                                    work_out(oi, here_p, here_m, whp, whm, cand_mark, cand_stamp, lp_v, lm_v);
                                 }
                                 lp = lp_v[idx];
                                 lm = lm_v[idx];

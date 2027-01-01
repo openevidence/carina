@@ -1708,11 +1708,31 @@ static bool test_hic_global_phasing_and_null() {
 
 #include "phase_paths.hpp"
 
+// Two alleles, one of which goes on for longer at its beginning, share a word at every hundredth base: all of these speak for alleles, whichever
+// of the two is the longer, and on either strand.
+static bool test_alleles_of_different_length() {
+    using namespace carina::v10::origin;
+    bool ok = true;
+    for (const int64_t more : {0, 800, 5000}) for (const bool first : {false, true}) for (const bool opposite : {false, true}) {
+        const int64_t u_more = first ? more : 0, v_more = first ? 0 : more, together = 60000;
+        std::vector<SharedWord> words;
+        for (int64_t at = 0; at + 31 <= together; at += 100) words.push_back({0, 1, opposite, u_more + at, v_more + at});
+        StrandCounts counts;
+        counts[{0, 1}][opposite] = (int64_t)words.size();
+        const Shares shares = allelic_shares({together + u_more, together + v_more}, counts, words, 31, 100);
+        const double share = shares.at({0, 1})[opposite];
+        if (share < 0.95) { ok = false; std::cout << "  alleles that differ by " << (first ? more : -more) << " bases: share " << share << "\n"; }
+    }
+    std::cout << "[test_alleles_of_different_length] " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::string only = (argc > 1) ? argv[1] : "all";
     bool ok = true;
     if (only == "all" || only == "paths") ok &= phase_contract::check_all();
     if (only == "all" || only == "ac") ok &= test_trio_autocorr();
+    if (only == "all" || only == "length") ok &= test_alleles_of_different_length();
     if (only == "all" || only == "empty_drop") ok &= test_empty_drop_accounting();
     if (only == "all" || only == "thr") ok &= test_bp_exact_threshold_rooting();
     if (only == "all" || only == "weak") ok &= test_bp_weak_consistent_component();

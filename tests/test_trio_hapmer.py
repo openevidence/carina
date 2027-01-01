@@ -458,3 +458,97 @@ def test_trio_parental_n_bases_skipped_and_rc_invariant(tmp_path: Path) -> None:
     assert n_m == res_n_rc.stats["mat_hapmers"]
     for a, b in (("n.fa", "n_rc.fa"), ("n_h1.fa", "n_rc_h1.fa"), ("n_h2.fa", "n_rc_h2.fa")):
         assert hashlib.sha256((tmp_path / a).read_bytes()).hexdigest() == hashlib.sha256((tmp_path / b).read_bytes()).hexdigest()
+    _assert_trio_pinned_z2_preserves_unpinned_edge_cut(tmp_path / "z2_pin_precision")
+def _assert_trio_pinned_z2_preserves_unpinned_edge_cut(tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    """Trio-pinned Z2 components must freeze confident pins rather than adding 1e16 penalties that erase small edge weights via binary64 ULP loss."""
+    rng = np.random.default_rng(1707)
+    bases = np.array(list("ACGT"))
+
+    def rand_dna(n: int) -> str:
+        return "".join(bases[rng.integers(0, 4, size=n)])
+
+    def mutate_snps(seq: str, rate: float = 0.015) -> str:
+        arr = list(seq)
+        pos = rng.choice(len(arr), size=max(1, int(round(len(arr) * rate))), replace=False)
+        alts = {"A": "CGT", "C": "AGT", "G": "ACT", "T": "ACG"}
+        for p in pos:
+            arr[int(p)] = alts[arr[int(p)]][int(rng.integers(0, 3))]
+        return "".join(arr)
+
+    def embed_blocks(seq: str, blocks: list[str], start: int = 3000, step: int = 3000) -> str:
+        arr = list(seq)
+        for i, blk in enumerate(blocks):
+            at = start + i * step
+            arr[at:at + len(blk)] = list(blk)
+        return "".join(arr)
+
+    def sim_hifi(contigs: list[str], cov: int, prefix: str) -> list[tuple[str, str, str]]:
+        out = []
+        idx = 0
+        for ci, seq in enumerate(contigs):
+            L = len(seq)
+            n_reads = max(30, (L * cov) // 9000)
+            for _ in range(n_reads):
+                rlen = min(L, int(rng.integers(8000, 10500)))
+                st = int(rng.integers(0, max(1, L - rlen + 1)))
+                s = seq[st:st + rlen]
+                if rng.random() < 0.5:
+                    s = _revcomp(s)
+                out.append((f"{prefix}_{ci}_{idx}", s, "I" * len(s)))
+                idx += 1
+        return out
+
+    # 8 strictly descending parental-informative anchor chromosomes (16 confident Trio pins at indices a=0..15
+    # -> sc reaches 1.6e17 [1 ULP = 32.0, half-ULP = 16.0] under a 1e16 penalty before reaching shorter unpinned V1 at a=16!).
+    # Maternal chr0 is +45 kb longer so length-balance tie-breaking favors V1 (44 kb) -> hap1,
+    # directly opposing the real z2_adj collinear (23, 81)-minimizer edge weight (~8 doubletons < 16 half-ULP) pushing V1 -> hap2.
+    pat_chrs, mat_chrs = [], []
+    for k in range(8):
+        base = rand_dna(76000 - k * 2500)
+        p_seq = mutate_snps(base, 0.015)
+        m_seq = mutate_snps(base, 0.015) + (rand_dna(45000) if k == 0 else "")
+        pat_chrs.append(p_seq)
+        mat_chrs.append(m_seq)
+
+    # Link all 8 pairs into one connected z2_adj component via 2x400 bp shared blocks (~14 (23,81)-minimizers,
+    # well below 8 kb reads so no overlap joins occur).
+    for k in range(7):
+        chain_b = [rand_dna(400) for _ in range(2)]
+        pat_chrs[k] = embed_blocks(pat_chrs[k], chain_b, start=2000, step=3500)
+        pat_chrs[k + 1] = embed_blocks(pat_chrs[k + 1], chain_b, start=10000, step=3500)
+        pair_b = [rand_dna(400) for _ in range(2)]
+        pat_chrs[k] = embed_blocks(pat_chrs[k], pair_b, start=20000, step=3500)
+        mat_chrs[k] = embed_blocks(mat_chrs[k], pair_b, start=20000, step=3500)
+    pair_last = [rand_dna(400) for _ in range(2)]
+    pat_chrs[7] = embed_blocks(pat_chrs[7], pair_last, start=20000, step=3500)
+    mat_chrs[7] = embed_blocks(mat_chrs[7], pair_last, start=20000, step=3500)
+
+    # Shorter Mendelian 0/1 x 0/1 unpinned contig V1 (44 kb, present in BOTH parents -> t_llr == 0)
+    # linked to pat_chrs[7] (a=15, hap1) via a 450 bp block (~8 collinear (23,81)-minimizer doubletons < 16 half-ULP at 1.6e17).
+    v1_seq = rand_dna(44000)
+    v1_link = [rand_dna(450)]
+    pat_chrs[7] = embed_blocks(pat_chrs[7], v1_link, start=35000, step=2000)
+    v1_seq = embed_blocks(v1_seq, v1_link, start=10000, step=2000)
+    sig_v1 = v1_seq[30000:30060]
+
+    child_reads = sim_hifi(pat_chrs + mat_chrs + [v1_seq], cov=16, prefix="c")
+    # Identical V1 parental reads in both parents guarantee exact 0/1 x 0/1 (0 pat & 0 mat hap-mers on V1)!
+    v1_par_reads = sim_hifi([v1_seq], cov=20, prefix="vpar")
+    pat_reads = sim_hifi(pat_chrs, cov=16, prefix="p") + v1_par_reads
+    mat_reads = sim_hifi(mat_chrs, cov=16, prefix="m") + [(f"m_{n}", s, q) for n, s, q in v1_par_reads]
+
+    cfq, pfq, mfq = tmp_path / "c.fq", tmp_path / "p.fq", tmp_path / "m.fq"
+    _write_fq(cfq, child_reads)
+    _write_fq(pfq, pat_reads)
+    _write_fq(mfq, mat_reads)
+
+    h1_fa = tmp_path / "hap1.fa"
+    h2_fa = tmp_path / "hap2.fa"
+    assemble(cfq, tmp_path / "all.fa", paternal=pfq, maternal=mfq, out_hap1=h1_fa, out_hap2=h2_fa, threads=4)
+
+    def has_sig(fa: Path, sig: str) -> bool:
+        txt = "".join(ln.strip().upper() for ln in fa.read_text().splitlines() if not ln.startswith(">"))
+        return sig in txt or _revcomp(sig) in txt
+
+    assert has_sig(h2_fa, sig_v1) and not has_sig(h1_fa, sig_v1), "V1 (trans-linked to pat_chrs[7] on hap1) must land on hap2!"

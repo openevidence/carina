@@ -396,6 +396,7 @@ struct AssemblyOutput {
     uint64_t n_dup_1n_checked = 0; // non-bridge backbone reads shared across dosage=1 hap1/hap2 contigs
     uint64_t n_circular = 0;
     double est_1n_depth = 0.0;
+    double depth_drift = 0.0; // by how much the coverage changes along the genome: the logarithm of the deepest place against the shallowest
     double wall_s = 0.0;
 };
 

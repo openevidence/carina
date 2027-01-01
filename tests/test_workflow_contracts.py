@@ -799,3 +799,91 @@ def test_thread_count_is_at_least_one() -> None:
         with pytest.raises(ValueError):
             CarinaAssembler(threads=bad)
     assert [CarinaAssembler(threads=n).threads for n in (1, 5)] == [1, 5]
+
+
+def test_v17_gfa_a_lines_name_input_reads_at_exact_contig_bases(tmp_path: Path) -> None:
+    """A lines hold what the FASTQ calls each read and the bases of the finished contig that it covers, on a line and on a circle."""
+    rng = random.Random(1701)
+    line, circle = _make_genome(60000, seed=1702), _make_genome(30000, seed=1703)
+    # Homopolymers make places in runs and places in bases differ by far.
+    for g in (0, 1):
+        s = list(line if g == 0 else circle)
+        for at in range(500, len(s) - 500, 40):
+            s[at:at + 6] = s[at] * 6
+        if g == 0:
+            line = "".join(s)
+        else:
+            circle = "".join(s)
+    reads = []
+    for genome, closed, n in ((line, False, 300), (circle, True, 150)):
+        for i in range(n):
+            length = rng.randrange(4000, 7000)
+            at = rng.randrange(len(genome) if closed else len(genome) - length)
+            s = (genome + genome)[at:at + length]
+            s = "".join(c if rng.random() > 0.002 else rng.choice("ACGT") for c in s)
+            if rng.random() < 0.5:
+                s = _revcomp(s)
+            if i % 10 == 0:
+                s = s[:50] + "N" * 80 + s[130:]  # what comes before is a read too short to keep
+            reads.append((f"m84/{len(reads)}/ccs", s, "I" * len(s)))
+    fq = tmp_path / "in.fq.gz"
+    _write_fastq(fq, [(f"{n} np:i:9", s, q) for n, s, q in reads])
+    gfa = tmp_path / "out.gfa"
+    assemble(fq, tmp_path / "out.fa", out_gfa=gfa, threads=4, quiet=True)
+    by_name = {n: s for n, s, _ in reads}
+    contigs: dict[str, str] = {}
+    circular = set()
+    checked = 0
+    for ln in gfa.read_text().splitlines():
+        f = ln.split("\t")
+        if f[0] == "S":
+            contigs[f[1]] = f[2]
+        elif f[0] == "L":
+            circular.add(f[1])
+    assert len(circular) == 1 and len(contigs) == 2
+    for ln in gfa.read_text().splitlines():
+        f = ln.split("\t")
+        if f[0] != "A":
+            continue
+        pos, beg, end = int(f[2]), int(f[5]), int(f[6])
+        read = by_name[f[4]][beg:end]
+        assert len(read) == end - beg >= 605
+        if f[3] == "-":
+            read = _revcomp(read)
+        contig = contigs[f[1]]
+        there = (contig + contig if f[1] in circular else contig)[pos:pos + len(read)]
+        assert len(there) == len(read)
+        same = sum(a == b for a, b in zip(read, there))
+        assert same >= 0.98 * len(read), (f, same / len(read))
+        checked += 1
+    assert checked >= 20
+
+
+def test_v17_short_read_gfa_states_the_coverage_of_every_contig(tmp_path: Path) -> None:
+    """A plasmid that is read ten times as often as the chromosome says so in dp:f:, rd:i: and KC:i:."""
+    rng = random.Random(1711)
+    chromosome, plasmid = _make_genome(80000, seed=1712), _make_genome(6000, seed=1713)
+    r1, r2 = [], []
+    for genome, depth in ((chromosome, 40), (plasmid, 400)):
+        for _ in range(depth * len(genome) // 300):
+            at = rng.randrange(len(genome) - 400)
+            frag = genome[at:at + 400]
+            if rng.random() < 0.5:
+                frag = _revcomp(frag)
+            r1.append((f"p{len(r1)}/1", frag[:150], "I" * 150))
+            r2.append((f"p{len(r2)}/2", _revcomp(frag[-150:]), "I" * 150))
+    f1, f2, gfa = tmp_path / "r1.fq.gz", tmp_path / "r2.fq.gz", tmp_path / "s.gfa"
+    _write_fastq(f1, r1)
+    _write_fastq(f2, r2)
+    assert cli_main(["assemble", "-1", str(f1), "-2", str(f2), "-o", str(tmp_path / "s.fa"), "--gfa", str(gfa), "-t", "4", "--quiet"]) == 0
+    seen = 0
+    for ln in gfa.read_text().splitlines():
+        f = ln.split("\t")
+        if f[0] != "S" or len(f[2]) < 1000:
+            continue
+        tags = {x[:5]: float(x[5:]) for x in f[3:]}
+        want = 400 if f[2][500:560] in plasmid + _revcomp(plasmid) else 40
+        assert 0.8 * want <= tags["dp:f:"] <= 1.2 * want, (len(f[2]), tags)
+        assert abs(tags["rd:i:"] - tags["dp:f:"]) <= 0.5 + 1e-6 and abs(tags["KC:i:"] - tags["dp:f:"] * len(f[2])) <= 0.01 * len(f[2]) + 1
+        seen += want == 400
+    assert seen >= 1
