@@ -100,9 +100,18 @@ public:
 struct ReadSupport {
     std::vector<uint64_t> bits;
     size_t block_mask = 0;
+    unsigned not_enough = 0; // a word that so many reads have is not confirmed
+    double by_chance = 0.0;  // how likely it is that a word is not although it is right
+
+    // `depth`: reads over a place. `right`: how many of their words are.
+    void expect(double depth, double right) {
+        const double seen = depth * right;
+        by_chance = std::exp(-seen) * (not_enough > 0u ? 1.0 + seen : 1.0);
+    }
 
     void freeze(detail::BlockedCbf2& count, unsigned unconfirmed, [[maybe_unused]] int n_threads) {
         block_mask = count.block_mask;
+        not_enough = unconfirmed;
         bits.resize(count.words.size() / 2);
         #pragma omp parallel for num_threads(n_threads) schedule(static)
         for (size_t i = 0; i < bits.size(); ++i) {
@@ -125,6 +134,54 @@ struct ReadSupport {
         return (bit(a) & bit(b) & bit(c) & 1u) != 0;
     }
 };
+
+// How many of the words of the reads are right, that is stand in the contigs as well? Asked is a sample of either. It is not told by the rate
+// at which reads differ in runs, for they err in the lengths of runs too.
+template <typename ContigT>
+inline double right_words(const std::vector<ContigT>& contigs, const std::vector<const carina_ext::PackedReadStore*>& stores, [[maybe_unused]] int n_threads) {
+    constexpr int kK = 31;
+    constexpr uint64_t kMask = (1ULL << (2 * kK)) - 1ULL;
+    constexpr uint64_t kMostWords = 1ULL << 22; // of the contigs
+    constexpr size_t kReads = 4096;             // of every kind
+    uint64_t total = 0, sample = 0;
+    for (const auto& c : contigs) total += c.seq.size();
+    while (total / (sample + 1ULL) > kMostWords) sample = 2ULL * sample + 1ULL;
+    auto each_word = [&](const std::string& s, const auto& visit) {
+        uint64_t kf = 0, kr = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            const uint64_t b = (uint64_t)carina::base2code(s[i]) & 3ULL;
+            kf = ((kf << 2) | b) & kMask;
+            kr = (kr >> 2) | ((3ULL - b) << (2 * kK - 2));
+            if (i + 1 < (size_t)kK) continue;
+            const uint64_t h = detail::mix64_pol(std::min(kf, kr));
+            if ((h & sample) == 0ULL) visit(h);
+        }
+    };
+    std::vector<uint64_t> there;
+    #pragma omp parallel num_threads(n_threads)
+    {
+        std::vector<uint64_t> own;
+        #pragma omp for schedule(dynamic, 1) nowait
+        for (size_t c = 0; c < contigs.size(); ++c) each_word(contigs[c].seq, [&](uint64_t h) { own.push_back(h); });
+        #pragma omp critical
+        there.insert(there.end(), own.begin(), own.end());
+    }
+    std::sort(there.begin(), there.end());
+    uint64_t asked = 0, right = 0;
+    for (const auto* reads : stores) {
+        const size_t step = std::max<size_t>(1, reads->size() / kReads);
+        #pragma omp parallel num_threads(n_threads) reduction(+:asked, right)
+        {
+            std::string s;
+            #pragma omp for schedule(dynamic, 16)
+            for (size_t r = 0; r < reads->size(); r += step) {
+                reads->decode_seq((uint32_t)r, s);
+                each_word(s, [&](uint64_t h) { ++asked; right += std::binary_search(there.begin(), there.end(), h); });
+            }
+        }
+    }
+    return (double)(right + 1) / (double)(asked + 2);
+}
 
 inline ReadSupport count_read_kmers(const std::vector<const carina_ext::PackedReadStore*>& stores, uint64_t assembled_bp, double err_rate, [[maybe_unused]] int n_threads) {
     constexpr int kK = 31;

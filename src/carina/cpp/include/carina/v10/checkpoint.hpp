@@ -133,14 +133,16 @@ struct CkptIO {
             && wr_vec(fp, s.any_variant_) && wr_vec(fp, s.share_);
     }
     static inline bool rd_site(FILE* fp, SiteLaw& s) {
-        return rd_quality(fp, s.quality) && rd_pod(fp, s.reads_)
+        const bool ok = rd_quality(fp, s.quality) && rd_pod(fp, s.reads_)
             && rd_share(fp, s.errors_) && rd_share(fp, s.variants_) && rd_share(fp, s.paired_)
             && rd_pod(fp, s.places_) && rd_pod(fp, s.some_) && rd_pod(fp, s.alone_) && rd_pod(fp, s.rarer_)
             && rd_vec(fp, s.by_chance_) && rd_pod(fp, s.have_) && rd_pod(fp, s.kind_)
             && rd_pod(fp, s.wrong_) && rd_pod(fp, s.right_) && rd_pod(fp, s.log1p_neg_some_)
             && rd_pod(fp, s.errors_per_run_)
             && rd_vec(fp, s.error_) && rd_vec(fp, s.linked_) && rd_vec(fp, s.lone_)
-            && rd_vec(fp, s.any_variant_) && rd_vec(fp, s.share_);
+            && rd_vec(fp, s.any_variant_) && rd_vec(fp, s.share_) && s.share_.size() == s.error_.size() && s.any_variant_.size() == s.error_.size() && s.error_.size() == ShareLaw::at(0, s.reads_ + 1);
+        if (ok) s.tabulate_beside(); // follows from these
+        return ok;
     }
     static inline bool wr_first(FILE* fp, const FirstReading& f) {
         return wr_vec(fp, f.all_) && wr_vec(fp, f.from_) && wr_pod(fp, f.runs_);

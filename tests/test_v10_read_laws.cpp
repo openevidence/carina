@@ -2,6 +2,7 @@
 #include "carina/v10/aln_pieces.hpp"
 #include "carina/v10/hap_ec.hpp"
 #include "carina/v10/overlap_law.hpp"
+#include "carina/v10/read_choice.hpp"
 #include "carina/v10/read_breaks.hpp"
 #include "carina/v10/read_placements.hpp"
 #include "carina/v10/shown_versions.hpp"
@@ -14,8 +15,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <numeric>
 #include <random>
+#include <unordered_set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -787,9 +790,340 @@ void noisy_reads_are_told_apart_only_where_they_differ() {
     }
 }
 
+// However many errors reads have, a seed is never so short that it is found elsewhere by chance, on either strand.
+void seeds_are_too_long_to_be_met_by_chance() {
+    std::string wrong;
+    for (const double bases : {1e7, 4e8, 6e9}) for (const double errors : {0.0005, 0.01, 0.04, 0.12, 0.25}) {
+        const int K = calibrate_hpc_seed((uint64_t)bases, errors).K;
+        const double met = 2.0 * bases / (4.0 * std::pow(3.0, K - 1)); // after the first run each has one of three bases
+        if (met >= 1.0) wrong += " " + std::to_string(K) + " of " + std::to_string(bases) + " bases: " + std::to_string(met);
+    }
+    check(wrong.empty(), "seeds are too long to be met by chance:" + wrong);
+}
+
+// Reads of which every seventh base is wrong. The genome has a gene twice, the second time the other way round and a quarter of it
+// different, and an insertion element at ten places. Most reads become what is there where they are from. (Between the elements all may still
+// have the same few errors. The contigs are told by the reads as they were: test_noisy_reads_around_insertion_elements.)
+void noisy_reads_are_not_corrected_towards_other_places() {
+    std::mt19937_64 rng(2718);
+    auto dna = [&](size_t n) { std::string s; while (s.size() < n) s += "ACGT"[rng() % 4]; return s; };
+    auto changed = [&](std::string s, uint64_t of_100) { for (char& c : s) if (rng() % 100 < of_100) c = "ACGT"[(std::string("ACGT").find(c) + 1 + rng() % 3) % 4]; return s; };
+    const std::string gene = dna(5000), element = dna(1300);
+    std::string genome = dna(9000) + gene + dna(1500) + carina::revcomp(changed(gene, 22)) + dna(9000);
+    for (int k = 0; k < 10; ++k) genome += (k % 2 ? element : carina::revcomp(element)) + dna(2500 + rng() % 2000);
+    const auto dir = std::filesystem::temp_directory_path() / ("carina_places_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    carina_ext::PackedReadStore store;
+    store.open_for_write((dir / "reads.2bit").string(), true);
+    const std::string around = genome + genome;
+    std::vector<std::string> from;
+    for (size_t r = 0; r < 60 * genome.size() / 7000; ++r) {
+        const size_t length = 5000 + rng() % 4000;
+        from.push_back(around.substr(rng() % genome.size(), length));
+        std::string shown;
+        for (const char c : from.back()) {
+            const auto p = rng() % 1000; // most errors are insertions
+            if (p < 80) shown += "ACGT"[rng() % 4];
+            if (p < 115 && p >= 80) continue;
+            shown += p >= 115 && p < 140 ? "ACGT"[rng() % 4] : c;
+        }
+        if (rng() & 1) { shown = carina::revcomp(shown); from.back() = carina::revcomp(from.back()); }
+        store.append_seq(shown, 20.0f, 0, false, carina_ext::fast_hash_seq128(shown));
+    }
+    check(store.finalize_and_mmap(false), "reads of a genome with copies are stored");
+    const EcStats st = run_hap_ec(store, 0.12, dir.string(), 4);
+    std::string s;
+    size_t words = 0, own = 0;
+    for (size_t r = 0; r < store.size() && r < from.size(); ++r) {
+        store.decode_seq(r, s);
+        std::unordered_set<std::string> there;
+        for (size_t i = 0; i + 25 <= from[r].size(); ++i) there.insert(from[r].substr(i, 25));
+        for (size_t i = 300; i + 325 <= s.size(); i += 5) { ++words; own += there.contains(s.substr(i, 25)); }
+    }
+    check(st.ok && 10 * own > 9 * words, "noisy reads are not corrected towards other places: " + std::to_string(own) + " of " + std::to_string(words) + " words are right");
+    store.close_mapping();
+    std::filesystem::remove_all(dir);
+}
+
+// Of a plasmid there are two forms: half of it lies the other way round, between two copies of a repeat. Both have the same sequence on either side
+// and the same length between, so that reads of one can be laid over reads of the other from end to end. Of those with the most
+// errors nine in ten at least neither become a mixture of both nor are cut.
+void reads_are_not_taken_for_those_with_an_inversion() {
+    std::mt19937_64 rng(611);
+    auto dna = [&](size_t n) { std::string s; while (s.size() < n) s += "ACGT"[rng() % 4]; return s; };
+    const std::string repeat = dna(600), left = dna(2300), right = dna(2600), rest = dna(150000);
+    const std::array<std::string, 2> form{repeat + left + carina::revcomp(repeat) + right, repeat + carina::revcomp(left) + carina::revcomp(repeat) + right};
+    const auto dir = std::filesystem::temp_directory_path() / ("carina_forms_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    carina_ext::PackedReadStore store;
+    store.open_for_write((dir / "reads.2bit").string(), true);
+    std::vector<std::string> from;
+    std::vector<uint8_t> asked;
+    auto read = [&](const std::string& molecule, bool noisy, bool ask) {
+        std::string shown;
+        for (const char c : molecule) {
+            const auto p = rng() % 1000, more = (uint64_t)(noisy ? 3 : 1);
+            if (p < 20 * more) continue;
+            if (p < 30 * more) shown += "ACGT"[rng() % 4];
+            shown += p >= 30 * more && p < 65 * more ? "ACGT"[rng() % 4] : c;
+        }
+        if (rng() & 1) { shown = carina::revcomp(shown); from.push_back(carina::revcomp(molecule)); }
+        else from.push_back(molecule);
+        asked.push_back(ask);
+        store.append_seq(shown, 20.0f, 0, false, carina_ext::fast_hash_seq128(shown));
+    };
+    for (size_t r = 0; r < 40 * rest.size() / 5000; ++r) read(rest.substr(rng() % (rest.size() - 5000), 5000), false, false);
+    for (int r = 0; r < 120; ++r) {
+        const std::string& f = form[(size_t)(r % 2)];
+        const bool noisy = r % 10 < 2;
+        read((f + f).substr(rng() % f.size(), noisy ? f.size() : 2000 + rng() % 4000), noisy, noisy);
+    }
+    check(store.finalize_and_mmap(false), "reads of two forms are stored");
+    const EcStats st = run_hap_ec(store, 0.03, dir.string(), 4);
+    int spoilt = 0, all = 0;
+    std::string s;
+    for (size_t r = 0; r < store.size(); ++r) if (asked[r]) {
+        store.decode_seq(r, s);
+        std::unordered_set<std::string> there, here;
+        for (size_t i = 0; i + 25 <= s.size(); ++i) here.insert(s.substr(i, 25));
+        size_t words = 0, kept = 0;
+        for (size_t i = 200; i + 225 <= from[r].size(); i += 5) { ++words; kept += here.contains(from[r].substr(i, 25)); }
+        ++all;
+        spoilt += 100 * kept < 97 * words;
+    }
+    check(st.ok && 10 * spoilt <= all, "reads are not taken for those with an inversion: " + std::to_string(spoilt) + " of " + std::to_string(all) + " are spoilt");
+    store.close_mapping();
+    std::filesystem::remove_all(dir);
+}
+
+// The places that could fit are the ones that a search through every pair, read by read, finds; for one and for several words of reads.
+void company_is_exact() {
+    SiteLaw law = learned({200, 50, 200, 2000, 0.3, 0.01}, 5);
+    law.widen(150);
+    std::mt19937_64 rng(6);
+    size_t pairs = 0, judged = 0, fitting = 0, wrong = 0;
+    for (const size_t reads : {4u, 9u, 20u, 40u, 64u, 65u, 150u}) for (int time = 0; time < 24; ++time) {
+        const size_t words = (reads + 63) / 64, places = 150;
+        std::vector<uint64_t> sets(2 * places * words, 0ULL);
+        std::vector<double> rate(reads, 0.0), rare;
+        std::vector<AlleleCounts> of;
+        std::vector<uint32_t> kept;
+        std::vector<uint8_t> seldom;
+        const double needed = 6.0;
+        SiteCompany company;
+        company.begin(reads);
+        for (size_t y = 0; y < places; ++y) {
+            const double share = std::array{0.04, 0.1, 0.3, 0.5}[rng() % 4];
+            const bool same = rng() % 3 == 0; // the first half of the reads, but for errors
+            for (size_t r = 0; r < reads; ++r) {
+                if (rng() % 10 == 0) continue;
+                const double u = std::uniform_real_distribution<>(0.0, 1.0)(rng);
+                sets[(2 * y + 1) * words + r / 64] |= 1ULL << (r % 64);
+                if (same ? (2 * r < reads) != (u < 0.02) : u < share) sets[2 * y * words + r / 64] |= 1ULL << (r % 64);
+            }
+            int k = 0, n = 0;
+            for (size_t w = 0; w < words; ++w) { k += std::popcount(sets[2 * y * words + w]); n += std::popcount(sets[(2 * y + 1) * words + w]); }
+            of.push_back(counts(k, n));
+            rare.push_back(law.rarity(of.back()));
+            seldom.push_back(10 * k < 3 * n);
+            if (y % 7 == 0 || k < 2) continue; // tells nothing
+            kept.push_back((uint32_t)y);
+            company.add((uint32_t)y, seldom.back() != 0u, &law, of.back(), rare.back(), needed);
+        }
+        company.end(sets);
+        for (size_t x = 0; x < places; ++x) {
+            const AlleleReads a{&sets[2 * x * words], &sets[(2 * x + 1) * words]};
+            const auto got = company.of(a, seldom[x] != 0u, sets, needed);
+            size_t at = 0;
+            for (const uint32_t y : kept) {
+                int shared = 0;
+                for (size_t w = 0; w < words; ++w) shared += std::popcount(sets[2 * x * words + w] & sets[2 * y * words + w]);
+                if (seldom[x] && seldom[y] && shared < 2) continue;
+                ++pairs;
+                const double fit = law.fits(a, {&sets[2 * y * words], &sets[(2 * y + 1) * words], 0.0, 0.0f, rare[y], 0}, rate, needed);
+                fitting += fit > needed;
+                while (at < got.size() && got[at] < y) ++at;
+                wrong += fit > needed && (at == got.size() || got[at] != y);
+            }
+        }
+        judged += company.judged;
+    }
+    check(wrong == 0 && fitting > 500 && 4 * judged < 3 * pairs, num((double)wrong) + " places that fit are passed over: of " + num((double)pairs) + " pairs " + num((double)judged) + " are judged, " + num((double)fitting) + " do");
+}
+
+// Which of two spellings of a read has fewer words that no other read has: the sample of words says the same as all of them.
+void spellings() {
+    std::mt19937_64 rng(10);
+    std::string genome;
+    for (int i = 0; i < 60000; ++i) genome += "ACGT"[rng() % 4];
+    for (int i = 0; i < 600; ++i) genome += genome.substr(genome.size() - 170, 170); // a satellite: words that a read has many times
+    const auto dir = std::filesystem::temp_directory_path() / ("spellings_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    auto errors = [&](const std::string& s, int one_in) { std::string t; for (const char c : s) { const auto u = rng() % (uint64_t)one_in; if (u == 0) continue; t += u == 1 ? "ACGT"[rng() % 4] : c; if (u == 2) t += "ACGT"[rng() % 4]; } return t; };
+    size_t wrong = 0, reads = 0, kept = 0;
+    for (const int noise : {20, 300}) {
+        std::vector<std::string> as_read, corrected;
+        for (int i = 0; i < 500; ++i) {
+            const std::string s = genome.substr(rng() % (genome.size() - 4000), 3000 + rng() % 1000);
+            const bool swapped = rng() % 5 == 0; // a correction that made it worse
+            as_read.push_back(errors(s, swapped ? 40 * noise : noise));
+            corrected.push_back(errors(s, swapped ? noise : 40 * noise));
+        }
+        carina_ext::PackedReadStore raw, now;
+        raw.open_for_write((dir / "raw").string(), true);
+        now.open_for_write((dir / "now").string(), true);
+        auto put = [](carina_ext::PackedReadStore& to, const std::string& s) {
+            std::vector<carina_ext::PackedRead> r;
+            carina_ext::pack_read(s, "", r);
+            to.append_packed(r.at(0).bytes.data(), r[0].bytes.size(), r[0].len, r[0].rle_len, 0.0f, 0, r[0].flipped, r[0].h, 0, false);
+        };
+        for (size_t i = 0; i < as_read.size(); ++i) { put(raw, as_read[i]); put(now, corrected[i]); }
+        raw.finalize_and_mmap(false);
+        now.finalize_and_mmap(false);
+        const auto sum = read_choice::differences(raw, now, 4);
+        std::map<uint64_t, std::pair<size_t, bool>> by; // the first read with a word; and whether there is another
+        for (size_t i = 0; i < as_read.size(); ++i) read_choice::words(as_read[i], [&](uint64_t h) { const auto [at, first] = by.try_emplace(h, i, false); at->second.second |= !first && at->second.first != i; });
+        for (size_t i = 0; i < as_read.size(); ++i) {
+            int64_t of = 0;
+            auto add = [&](const std::string& s, int sign) { read_choice::words(s, [&](uint64_t h) { const auto at = by.find(h); of += at == by.end() || (!at->second.second && at->second.first == i) ? sign : 0; }); };
+            add(corrected[i], 1);
+            add(as_read[i], -1);
+            ++reads;
+            kept += of > 0;
+            wrong += (of > 0) != (sum[i] > 0);
+        }
+    }
+    std::filesystem::remove_all(dir);
+    check(wrong == 0 && kept > reads / 10, "of " + num((double)reads) + " reads " + num((double)kept) + " are better as they were read; " + num((double)wrong) + " are judged otherwise by a sample of their words");
+}
+
+// Reads that lose whole stretches of a sequence, of ten bases on average: this is learned, a stretch is as likely on either strand, and that a
+// read lacks twelve bases is no longer taken for twelve errors. All that a short sequence may be read as
+// sums up to one, but for the stretches that would go on beyond it.
+void lost_stretches() {
+    std::mt19937_64 rng(12);
+    const size_t beside = ReadErrors::kBeside, length = 60;
+    ReadErrors law;
+    ReadErrors::Scratch w;
+    for (int round = 0; round < 12; ++round) {
+        rng.seed(12);
+        ReadErrors::Counts n;
+        for (int r = 0; r < 4000; ++r) {
+            std::string t, s;
+            for (size_t i = 0; i < length + 2 * beside; ++i) t += "ACGT"[rng() % 4];
+            for (size_t i = 0; i < length; ++i) {
+                if (rng() % 200 == 0) { while (i + 1 < length && rng() % 10 != 0) ++i; continue; }
+                s += rng() % 300 == 0 ? "ACGT"[rng() % 4] : t[i + beside];
+            }
+            law.show(t, beside, length, s, w, -HUGE_VAL, &n);
+            uint32_t around = 0;
+            for (size_t i = 0; i < t.size(); ++i) { around = ReadErrors::extend(around, t[i]); if (i >= 2 * beside) n.see(around, 1.0); }
+        }
+        law.learn(n, 1.0, false);
+    }
+    double worst = 0.0, off = 0.0;
+    for (int time = 0; time < 200; ++time) {
+        std::string t;
+        for (size_t i = 0; i < length + 2 * beside; ++i) t += "ACGT"[rng() % 4];
+        const std::string all = t.substr(beside, length);
+        const double none = law.show(t, beside, length, all, w), one = law.show(t, beside, length, all.substr(0, 20) + all.substr(21), w), twelve = law.show(t, beside, length, all.substr(0, 20) + all.substr(32), w);
+        worst = std::max(worst, one - twelve); // 11 ln(10/9) = 1.2 nats, or less if one base may be lost at several places
+        const double turned = law.show(carina::revcomp(t), beside, length, carina::revcomp(all.substr(0, 20) + all.substr(32)), w);
+        off = std::max(off, std::abs(turned - twelve));
+        if (none < one) off = HUGE_VAL;
+    }
+    // A sequence of two bases, read as up to eight.
+    double sum = 0.0;
+    const std::string t = "ACGTACGT";
+    for (size_t m = 0; m <= 8; ++m) for (size_t x = 0; x < (size_t{1} << (2 * m)); ++x) {
+        std::string s;
+        for (size_t i = 0; i < m; ++i) s += "ACGT"[(x >> (2 * i)) & 3u];
+        sum += std::exp(law.show(t, beside, 2, s, w));
+    }
+    check(worst < 4.5 && off < 1e-6 && sum <= 1.0 + 1e-9 && sum > 0.98, "lost stretches: one of twelve bases is at most " + num(worst) + " nats less likely than one base, strands differ by " + num(off) + ", all that may be read sums up to " + num(sum));
+}
+
+// Several reads at once get what each gets alone, to the last bit: short and long ones, on the band and beyond it.
+void side_by_side() {
+    std::mt19937_64 rng(9);
+    ReadErrors law;
+    ReadErrors::Counts n;
+    for (uint32_t c = 0; c < ReadErrors::kBases; ++c) { n.bases[c] = ReadErrors::Counts::whole(1000.0); for (auto& x : n.base[c]) x = ReadErrors::Counts::whole((double)(rng() % 60)); }
+    for (uint32_t c = 0; c < ReadErrors::kGaps; ++c) { n.gaps[c] = ReadErrors::Counts::whole(1000.0); for (size_t e = 0; e < 4; ++e) n.gap[c][e] = ReadErrors::Counts::whole((double)(rng() % 60)); }
+    n.longer = ReadErrors::Counts::whole(300.0);
+    n.ended = ReadErrors::Counts::whole(900.0);
+    n.lost_longer = ReadErrors::Counts::whole(700.0);
+    n.lost_ended = ReadErrors::Counts::whole(300.0);
+    law.learn(n, 1.0, true, true);
+    ReadErrors::Scratch w;
+    size_t differ = 0, far = 0, all = 0;
+    for (int time = 0; time < 1500; ++time) {
+        const size_t length = time % 5 == 0 ? rng() % 200 : rng() % 40;
+        std::string t;
+        for (size_t i = 0; i < length + 2 * ReadErrors::kBeside; ++i) t += "ACGT"[rng() % 4];
+        std::vector<std::string> reads(1 + rng() % ReadErrors::kAtOnce);
+        std::array<const std::string*, ReadErrors::kAtOnce> of{};
+        std::array<double, ReadErrors::kAtOnce> strays{}, shown{};
+        for (size_t r = 0; r < reads.size(); ++r) {
+            for (size_t i = 0; i < length; ++i) {
+                if (rng() % 12 == 0) continue;
+                reads[r] += rng() % 12 == 0 ? "ACGT"[rng() % 4] : t[i + ReadErrors::kBeside];
+                while (rng() % 10 == 0) reads[r] += "ACGT"[rng() % 4];
+            }
+            if (rng() % 8 == 0) reads[r] = reads[r].substr(0, rng() % (reads[r].size() + 1));
+            if (rng() % 8 == 0) reads[r] += t + t;
+            of[r] = &reads[r];
+            strays[r] = rng() % 3 == 0 ? -HUGE_VAL : std::log(1e-3) - std::log(4.0) * (double)reads[r].size();
+        }
+        ReadErrors::prepare_contexts(t, ReadErrors::kBeside, length, w);
+        law.show_all(t, ReadErrors::kBeside, length, of.data(), reads.size(), w, strays.data(), shown.data());
+        for (size_t r = 0; r < reads.size(); ++r) {
+            const double alone = law.show(t, ReadErrors::kBeside, length, reads[r], w, strays[r]);
+            ++all;
+            differ += alone != shown[r];
+            far += std::abs((double)reads[r].size() - (double)length) > 32.0;
+        }
+    }
+    check(differ == 0 && far > 100, "reads side by side: " + num((double)differ) + " of " + num((double)all) + " differ from what each is alone, " + num((double)far) + " of them much longer or shorter than the sequence");
+}
+
+// A word is so long that it is not found elsewhere by chance, however often reads err; and no longer than it was where they seldom do.
+void words_tell_places() {
+    std::mt19937_64 rng(7);
+    WordChance even, two; // any base after any other; C and G are rare
+    std::string s = "A", t = "A";
+    while (s.size() < 200000) { const char c = "ACGT"[rng() % 4]; if (c != s.back()) s += c; }
+    while (t.size() < 200000) { const char c = rng() % 4 == 0 ? "CG"[rng() % 2] : "AT"[rng() % 2]; if (c != t.back()) t += c; }
+    even.add(s);
+    two.add(t);
+    const uint64_t runs = 240000000; // 100-fold of a bacterium
+    const int noisy = calibrate_hpc_seed(runs, 0.078, 51, even).K, plain = calibrate_hpc_seed(runs, 0.078, 51, two).K, good = calibrate_hpc_seed(runs, 0.001, 51, even).K;
+    check(even.found((double)runs, noisy) < 1.0 && even.found((double)runs, noisy - 2) >= 1.0, "at 14 % errors a word of " + num(noisy) + " runs is found by chance " + num(even.found((double)runs, noisy)) + " times");
+    check(plain > noisy && two.found((double)runs, plain) < 1.0, "where two bases are rare it takes " + num(plain));
+    check(good == 51, "where reads are accurate it is as long as before");
+    // The estimate is what counting gives.
+    const int k = 7;
+    std::vector<uint32_t> words;
+    std::mt19937_64 other(8);
+    std::string u = "A";
+    while (u.size() < 200000) { const char c = "ACGT"[other() % 4]; if (c != u.back()) u += c; }
+    std::vector<uint32_t> count(1u << (2 * k), 0u);
+    auto code = [&](const std::string& x, size_t i) { uint32_t f = 0, r = 0; for (int j = 0; j < k; ++j) { f = f << 2 | carina::base2code(x[i + (size_t)j]); r |= (3u - carina::base2code(x[i + (size_t)j])) << (2 * j); } return std::min(f, r); };
+    for (size_t i = 0; i + (size_t)k <= s.size(); ++i) ++count[code(s, i)];
+    double met = 0.0;
+    for (size_t i = 0; i + (size_t)k <= u.size(); ++i) met += count[code(u, i)];
+    met /= (double)(u.size() - (size_t)k + 1);
+    check(std::abs(met / even.found((double)s.size(), k) - 1.0) < 0.1, "a word of 7 is met " + num(met) + " times, expected " + num(even.found((double)s.size(), k)));
+}
+
 } // namespace
 
 int main() {
+    company_is_exact();
+    side_by_side();
+    lost_stretches();
+    spellings();
+    words_tell_places();
     shares();
     variants_and_repeated_errors();
     skipping_is_exact();
@@ -822,6 +1156,9 @@ int main() {
     shown_versions();
     versions_of_copies();
     noisy_reads_are_told_apart_only_where_they_differ();
+    seeds_are_too_long_to_be_met_by_chance();
+    noisy_reads_are_not_corrected_towards_other_places();
+    reads_are_not_taken_for_those_with_an_inversion();
     std::cout << (failed ? "FAILED " + std::to_string(failed) : std::string("all passed")) << "\n";
     return failed != 0;
 }

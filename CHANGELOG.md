@@ -2,6 +2,61 @@
 
 All notable changes to CARINA. Numbers come from the verified paired benchmarks of each release.
 
+## [1.7.0] - 2027-01-01
+
+### Added
+- **Assemblies from old PacBio reads (continuous long reads, about 15% errors).** *S. aureus* `SRR27467539` gave no contig in 30 minutes before (`v1.4.0`, 8 CPUs; a build made soon after `v1.6.0` closed it in 44 minutes); it is now one circular chromosome, in one of two runs base for base the one that Flye gives and in the other 2 bases shorter. `DRR170693` is one complete circle in five of five runs.
+- **Coverage that falls from the origin of replication to the terminus.** Where cells grow fast there is up to three times as much DNA near the origin. The number of copies is now judged against the coverage at the place, if a gradient explains it better than sudden steps do. None is found in the human, fly, cress and yeast genomes tried.
+- **Alleles that no parent, contact or read ties together** go to opposite haplotypes if they share more words in the same order than lie between with another partner.
+
+### Changed
+- **Reads that lose whole stretches.** What is lost goes on with a probability of its own, learned from the reads. On human chromosome 20 (HG002, PacBio HiFi 48x, two runs each) wrong indels in tandem repeats fall from about 250 to 105 and all errors from about 1,165 to 1,004.
+- **Reads are aligned in tandem repeats at the price the alignment itself has for a gap.** False structural insertions fall; polishing nanopore reads takes about 2 GiB more on human chromosome 20.
+
+### Fixed
+- Reads on either side of an inversion were aligned from end to end, straight across it, and noisy reads were then cut or became a mixture of both versions. In a simulation with 19% errors this spoilt 10 of 24 reads, and now 1.
+- A seed is never so short that it is met elsewhere by chance, and a read is only compared with reads from its own place.
+
+### Whole human genome (HG002, PacBio HiFi 48x alone, 90 CPUs, GIAB v5.0q)
+
+| | v1.4.0 | v1.7.0 | hifiasm 0.25.0 |
+|---|---:|---:|---:|
+| Small-variant errors, autosomes | 66,493 | 48,849 | 96,361 |
+| Of these, where both haplotypes are assembled | 31,603 | 20,513 | 66,370 |
+| False / missed structural variants | 846 / 5,614 | 233 / 5,153 | 245 / 5,299 |
+| Autosomal sequence on neither haplotype | 6.77 Mb | 3.39 Mb | 2.35 Mb |
+| N50 of haplotype 1 / haplotype 2 | 83.8 / 70.3 Mb | 72.8 / 70.3 Mb | 79.9 / 84.3 Mb |
+| Time | 13,639 s | 10,130 s | 14,677 s |
+| Peak RAM | 71.1 GiB | 79.7 GiB | 124.0 GiB |
+
+### Paired with `v1.6.0`, in one container each, 30 CPUs
+
+Each cell: `v1.6.0` -> `v1.7.0`. Primary contigs; QV is `yak qv` before its correction.
+
+| Dataset | N50 (Mb) | Contigs | QV | Time (s) | Peak RAM (GiB) |
+|---|---:|---:|---:|---:|---:|
+| *C. elegans* HiFi | 11.29 -> 6.21 | 46 -> 54 | 60.8 -> 60.4 | 292 -> 280 | 3.84 -> 3.84 |
+| *A. thaliana* HiFi | 22.17 -> 22.17 | 92 -> 91 | 58.3 -> 58.0 | 378 -> 407 | 4.73 -> 4.73 |
+| *D. melanogaster* F1 HiFi | 21.68 -> 21.61 | 399 -> 376 | 53.5 -> 52.8 | 556 -> 508 | 7.52 -> 7.47 |
+| *S. pombe* 20x HiFi | 4.73 -> 4.73 | 19 -> 24 | no error -> no error | 16 -> 18 | 1.01 -> 1.03 |
+| *S. pombe* 30x HiFi | 4.73 -> 4.73 | 21 -> 22 | no error -> no error | 20 -> 25 | 1.16 -> 1.15 |
+| *L. monocytogenes* ONT | 2.94 -> 2.94 | 1 -> 1 | no error -> no error | 187 -> 177 | 2.82 -> 2.81 |
+| *E. coli* 25922 ONT | 5.13 -> 5.13 | 6 -> 5 | no error -> no error | 174 -> 191 | 2.74 -> 2.76 |
+| *S. cerevisiae* ONT | 0.80 -> 0.80 | 25 -> 32 | 54.5 -> 49.6 | 211 -> 218 | 1.77 -> 1.87 |
+| *V. cholerae* ONT | 3.03 -> 3.03 | 9 -> 20 | 47.9 -> 40.0 | 402 -> 414 | 5.15 -> 4.21 |
+| *V. cholerae* hybrid | 3.03 -> 3.03 | 9 -> 20 | 44.9 -> 43.1 | 406 -> 423 | 5.39 -> 4.36 |
+| *C. difficile* HiFi | 4.22 -> 4.22 | 2 -> 2 | no error -> no error | 26 -> 31 | 1.63 -> 1.64 |
+| *K. pneumoniae* HiFi | 5.40 -> 5.40 | 3 -> 3 | no error -> no error | 47 -> 48 | 1.16 -> 1.18 |
+| *P. aeruginosa* HiFi | 6.71 -> 6.71 | 5 -> 5 | no error -> no error | 30 -> 31 | 1.31 -> 1.29 |
+| Human HG00733 MHC HiFi | 4.98 -> 4.98 | 1 -> 1 | 71.5 -> 74.9 | 16 -> 17 | 0.69 -> 0.68 |
+| *V. cholerae* Illumina | 0.18 -> 0.18 | 421 -> 421 | 33.9 -> 33.9 | 75 -> 74 | 2.29 -> 2.29 |
+| *P. aeruginosa* Illumina | 0.32 -> 0.32 | 102 -> 102 | 43.1 -> 43.1 | 95 -> 94 | 1.80 -> 1.81 |
+| Human chr20 trio | 36.53 -> 64.07 | 16 -> 13 | 66.2 -> 66.0 | 170 -> 168 | 4.28 -> 4.30 |
+| Human chr20 Hi-C | 64.86 -> 64.86 | 16 -> 14 | — -> — | 145 -> 144 | 2.22 -> 2.25 |
+| Human chr20 ONT | 27.83 -> 30.37 | 198 -> 194 | — -> — | 700 -> 726 | 6.99 -> 8.91 |
+
+With 1 in 5,000 reads left out the results vary: *C. elegans* N50 10.4 and 11.3 Mb; *V. cholerae* ONT 119 and 346 contigs, as more or less foreign DNA at 3 to 5x is kept (`v1.6.0`: 9 to 36); *D. melanogaster* N50 15.9 Mb and 452 contigs (`v1.6.0`: also 15.9 Mb in one of three runs); *S. cerevisiae* QV 49.6 to 55.9, and both forms of its 2-micron plasmid as circles in 3 of 8 runs (`v1.6.0`: 8 of 8).
+
 ## [1.6.1] - 2026-12-31
 
 ### Fixed

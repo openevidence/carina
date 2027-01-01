@@ -13,6 +13,7 @@
 // seeds side by side. Of seeds so frequent that not all reads that have them are looked up nothing is said.
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -41,9 +42,13 @@ public:
     void finish(int length) {
         const size_t n = seeds_.size();
         before_.assign(n + 1, 0);
+        absent_.assign(n + 1, 0);
+        fewest_.resize((size_t)std::bit_width(std::max<size_t>(1, n)));
+        for (auto& f : fewest_) f.assign(n, HUGE_VALF);
         over_ = std::max(1.0, (double)n * (double)seed_ / (double)std::max(1, length));
         for (size_t i = 0; i < n; ++i) {
             before_[i + 1] = before_[i];
+            absent_[i + 1] = absent_[i];
             if (!seeds_[i].all) continue;
             uint32_t most = seeds_[i].reads;
             for (size_t j = i; j-- > 0 && seeds_[i].at - seeds_[j].at <= around_; ) most = std::max(most, seeds_[j].reads);
@@ -54,15 +59,25 @@ public:
             const int64_t missing = units(std::log(r * (1.0 - p_ * std::min(1.0, have / own_)) / (1.0 - p_ * have / all) + 1.0 - r));
             seeds_[i].weight = (uint32_t)(units(std::log(r * all / std::max(have, own_) + 1.0 - r)) - missing);
             before_[i + 1] += missing;
+            absent_[i + 1] -= units(std::log(1.0 - p_ * have / all));
+            fewest_[0][i] = (float)all;
         }
+        for (size_t k = 1; k < fewest_.size(); ++k) for (size_t i = 0; i < n; ++i) fewest_[k][i] = std::min(fewest_[k - 1][i], fewest_[k - 1][std::min(n - 1, i + ((size_t)1 << (k - 1)))]);
     }
     // What the i-th seed adds if the other read has it too.
     uint32_t weight(size_t i) const { return seeds_[i].weight; }
     // What it means if the other read, which lies over [from, to) of this one, has none of the seeds there.
-    int64_t none(int32_t from, int32_t to) const {
-        auto first = [&](int32_t at) { return (size_t)(std::lower_bound(seeds_.begin(), seeds_.end(), at, [](const Seed& s, int32_t x) { return s.at < x; }) - seeds_.begin()); };
-        const size_t i = first(from), j = first(to - seed_ + 1);
-        return i < j ? before_[j] - before_[i] : 0;
+    int64_t none(int32_t from, int32_t to) const { return sum(before_, from, to); }
+    // How likely is it (nats) that a read is from here at all, if it has seeds of this one from `first` to `last` only although it would lie
+    // over [from, to)? With a transposon in the middle a read looks like hundreds of others, and most of these part from it where that ends.
+    // As many reads as lie over the least covered part of all this are from here, of those that lie over the least covered part of what is
+    // shared; and if this one is, on whichever haplotype, then errors have to explain what it lacks. Where there are no others nothing has to be.
+    double from_here(int32_t from, int32_t first, int32_t last, int32_t to) const {
+        const double lacks = nats(sum(absent_, from, first) + sum(absent_, last, to));
+        if (!(lacks > 0.0)) return 0.0;
+        const double shared = fewest(first, last), here = std::min({shared, fewest(from, first), fewest(last, to)});
+        const double elsewhere = shared - here; // to `here`
+        return elsewhere > 0.0 ? -std::log1p(elsewhere / here * std::exp(std::min(lacks, 700.0))) : 0.0;
     }
     // Of every run of the read: is there a seed nearby that more than `once` reads have?
     void repeated(double once, int length, std::vector<uint8_t>& at) const {
@@ -74,6 +89,18 @@ public:
     double nats(int64_t sum) const { return (double)sum / kUnits / over_; }
 
 private:
+    size_t seed_from(int32_t at) const { return (size_t)(std::lower_bound(seeds_.begin(), seeds_.end(), at, [](const Seed& s, int32_t x) { return s.at < x; }) - seeds_.begin()); }
+    int64_t sum(const std::vector<int64_t>& up_to, int32_t from, int32_t to) const {
+        const size_t i = seed_from(from), j = seed_from(to - seed_ + 1);
+        return i < j ? up_to[j] - up_to[i] : 0;
+    }
+    // Reads over the least covered place there.
+    double fewest(int32_t from, int32_t to) const {
+        const size_t i = seed_from(from), j = seed_from(to - seed_ + 1);
+        if (i >= j) return HUGE_VAL;
+        const size_t k = (size_t)std::bit_width(j - i) - 1;
+        return (double)std::min(fewest_[k][i], fewest_[k][j - ((size_t)1 << k)]);
+    }
     struct Seed { int32_t at; uint32_t reads; bool all; uint32_t weight; };
     static constexpr double kUnits = 4096.0; // of one nat: sums of whole numbers do not depend on their order
     static int64_t units(double nats) { return (int64_t)std::llround(kUnits * nats); }
@@ -86,7 +113,9 @@ private:
     double p_ = 1.0, own_ = 1.0, over_ = 1.0;
     int seed_ = 1, around_ = 0;
     std::vector<Seed> seeds_;
-    std::vector<int64_t> before_; // sums of what missing seeds mean
+    std::vector<int64_t> before_; // sums of what missing seeds mean,
+    std::vector<int64_t> absent_; // and of how unlikely it is that they are missing
+    std::vector<std::vector<float>> fewest_; // reads over the least covered of 2^k seeds from each on
 };
 
 } // namespace carina::v10

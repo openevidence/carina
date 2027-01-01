@@ -242,6 +242,7 @@ struct Index {
         }
     };
     std::array<Bin, shards> bins;
+    size_t first = 0, last = shards; // those that are in use
 
     static constexpr size_t kBfWords = size_t{1} << 20; // 8 MiB min (3-bit register-blocked L3 filter, grows dynamically to 1 GiB)
     static constexpr size_t kMaxBfWords = size_t{1} << 27; // 1 GiB max (un-saturated on 3.1-Gb WGS tiles)
@@ -281,6 +282,7 @@ struct Index {
             if (used == queue.size()) flush();
         };
         auto push_hash = [&](uint64_t h) {
+            if (shard(h) - first >= last - first) return;
             if (!bf) { check_bf_and_push(h); return; }
 #if defined(__GNUC__) || defined(__clang__)
             __builtin_prefetch(&bf[(h >> 24) & bmask]);
@@ -383,7 +385,7 @@ struct DeltaPage {
     std::vector<uint8_t> packed;
     struct Range { uint32_t id; size_t end; };
     std::vector<Range> ends;
-    size_t bytes = 0, events = 0;
+    size_t events = 0;
     std::array<size_t, Index::shards> first{};
 
     template<class Accept>
@@ -409,10 +411,11 @@ struct DeltaPage {
             packed.push_back(static_cast<uint8_t>(byte));
         }
     }
-    template<class Visit>
-    void replay(Visit visit) const {
+    // Of the reads that are `wanted`.
+    template<class Wanted, class Visit>
+    void replay(Wanted wanted, Visit visit) const {
         size_t j = 0;
-        for (auto [id, end] : ends) while (j < end) {
+        for (auto [id, end] : ends) for (j = wanted(id) ? j : end; j < end; ) {
             const unsigned header = packed[j++];
             const int sign = header >= starts ? 1 : -1;
             const size_t length = (header % starts) + word_length;
@@ -466,6 +469,15 @@ struct DeltaPage {
 // input molecule. Unchanged words cancel exactly. Break ties in favour of
 // the consensus. Memory tiling partitions the queries only: every tile is
 // compared to the complete raw input, including unchanged reads.
+//
+// Only the sign of a sum is asked for. Where reads err often, a read and
+// its correction differ in thousands of words, and a few hundred of them,
+// taken by their hash, tell it. So the shards are gone through in turn,
+// and a read is done once the words that it has in the others could turn
+// the sum with a chance of less than e^-L: of S words taken at random with
+// squared multiplicities V the sum is off by more than t with a chance of
+// exp(-t^2 / 2 (V + m t / 3)), m being the greatest multiplicity
+// (Bernstein). L makes that less than one read in 10^6 such runs.
 inline std::vector<int64_t> differences(const Store& raw, const Store& corrected, [[maybe_unused]] int threads,
                                         size_t word_budget = 0, const std::vector<uint32_t>* raw_ids = nullptr) {
     if (word_budget == 0) {
@@ -479,6 +491,7 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
     const carina_ext::ReadWindows corr_pages(corrected, 128);
     const carina_ext::ReadWindows raw_pages(raw, 128);
     std::vector<int64_t> loss(corrected.size(), 0);
+    std::vector<uint32_t> changed(corrected.size(), 0u); // words
     std::vector<DeltaPage> data(corr_pages.size());
     #pragma omp parallel num_threads(threads)
     {
@@ -497,9 +510,7 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
                 changes(a, b, [&](std::string_view seq, int sign) {
                     DeltaPage::split(seq, sign, [&](std::string_view s, size_t n, int dir) {
                         d.append(s, n, dir);
-                        d.bytes += 1 + (s.size() + 3)/4;
-                        d.events += n;
-                        words(s, [&](uint64_t h) { ++d.first[Index::shard(h)]; });
+                        changed[i] += (uint32_t)n;
                     });
                 });
                 d.ends.push_back({i, d.packed.size()});
@@ -511,85 +522,141 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
     raw.release_page_cache();
     corrected.release_page_cache();
     carina::trim_heap();
+
+    const double unlikely = std::log(1e6 * (double)std::max<size_t>(1, corrected.size())); // L
+    // Of a read that differs as much as most do, so many shards could be enough, were all words on one side.
+    size_t shards = Index::shards;
+    {
+        std::vector<uint32_t> n;
+        for (const uint32_t c : changed) if (c > 0u) n.push_back(c);
+        if (!n.empty()) {
+            std::nth_element(n.begin(), n.begin() + (std::ptrdiff_t)(n.size() / 2), n.end());
+            const double enough = 8.0 / 3.0 * unlikely; // t = V, m = 1
+            size_t few = 1;
+            while (few < Index::shards && (double)few * (double)n[n.size() / 2] < enough * (double)Index::shards) few *= 2;
+            if (few < Index::shards / 2) shards = few;
+        }
+    }
+    std::vector<uint8_t> done(corrected.size(), 0u);
+    struct Taken { double squares = 0.0, most = 1.0; };
+    std::vector<Taken> taken(corrected.size());
     const size_t max_raw_batch = std::min<size_t>(size_t{1} << 25, std::max<size_t>(size_t{1} << 20, (size_t)(raw.total_raw_bases / 32ULL)));
-    for (size_t begin = 0, end = 0; begin < corr_pages.size(); begin = end) {
-        Index index;
-        size_t cur_keys = 0;
-        auto compact_bins = [&]() {
-            size_t tot_u = 0;
-            #pragma omp parallel for num_threads(threads) reduction(+:tot_u) schedule(dynamic, 1)
-            for (size_t s = 0; s < Index::shards; ++s) {
-                auto& kv = index.bins[s].keys;
-                std::sort(kv.begin(), kv.end());
-                kv.erase(std::unique(kv.begin(), kv.end()), kv.end());
-                tot_u += kv.size();
-            }
-            cur_keys = tot_u;
-        };
-        while (end < corr_pages.size()) {
-            size_t b_beg = end, batch_ev = 0;
-            std::array<size_t, Index::shards> base_sz{}, add_sz{};
-            for (size_t s = 0; s < Index::shards; ++s) base_sz[s] = index.bins[s].keys.size();
-            do {
-                auto& d = data[end];
-                if (end != b_beg && batch_ev + d.events > max_raw_batch) break;
-                batch_ev += d.events;
-                for (size_t s = 0; s < Index::shards; ++s) {
-                    const size_t st = base_sz[s] + add_sz[s];
-                    add_sz[s] += d.first[s];
-                    d.first[s] = st;
-                }
-                ++end;
-            } while (end < corr_pages.size() && batch_ev < max_raw_batch);
-            if (batch_ev > 0) {
-                for (size_t s = 0; s < Index::shards; ++s) index.bins[s].keys.resize(base_sz[s] + add_sz[s]);
-                #pragma omp parallel for num_threads(threads) schedule(dynamic)
-                for (size_t p = b_beg; p < end; ++p) data[p].replay([&](uint32_t, uint64_t h, int) {
-                    const size_t s = Index::shard(h);
-                    index.bins[s].keys[data[p].first[s]++] = h & Index::shard_mask;
-                });
-                cur_keys += batch_ev;
-                compact_bins();
-                if (cur_keys >= word_budget) break;
-            }
+    for (size_t from = 0, to = shards; from < Index::shards; from = to, to = std::min(Index::shards, 2 * to)) {
+        auto asked = [&](uint32_t i) { return done[i] == 0u && changed[i] > 0u; };
+        auto within = [&](size_t s) { return s - from < to - from; };
+        #pragma omp parallel for num_threads(threads) schedule(dynamic)
+        for (size_t p = 0; p < data.size(); ++p) {
+            auto& d = data[p];
+            d.first.fill(0);
+            d.events = 0;
+            d.replay(asked, [&](uint32_t, uint64_t h, int) { const size_t s = Index::shard(h); if (within(s)) { ++d.first[s]; ++d.events; } });
         }
-        if (cur_keys == 0) continue;
-        for (size_t s = 0; s < Index::shards; ++s) index.bins[s].keys.shrink_to_fit();
-        carina::trim_heap();
-        #pragma omp parallel for num_threads(threads) schedule(dynamic)
-        for (size_t s = 0; s < Index::shards; ++s) index.bins[s].finish(raw.size());
-        size_t n_unique = 0;
-        for (size_t s = 0; s < Index::shards; ++s) n_unique += index.bins[s].keys.size();
-        size_t bf_w = Index::kBfWords;
-        if (n_unique > Index::kBfWords * 32u) { while (bf_w < Index::kMaxBfWords && bf_w * 8u < n_unique) bf_w <<= 1; }
-        index.bf_mask = bf_w - 1u;
-        index.changed_bf.assign(bf_w, 0ULL);
-        #pragma omp parallel for num_threads(threads) schedule(dynamic)
-        for (size_t s = 0; s < Index::shards; ++s) {
-            const auto& b = index.bins[s];
-            for (size_t g = 0; g + 1 < b.groups.size(); ++g) {
-                for (size_t i = b.groups[g].start; i < b.groups[g + 1].start; ++i) {
-                    const uint64_t full_h = (uint64_t(s) << Index::width) | (uint64_t(g) << b.shift) | (b.keys[i] & b.mask);
-                    __atomic_fetch_or(&index.changed_bf[(full_h >> 24) & index.bf_mask], Index::bf_mask3(full_h), __ATOMIC_RELAXED);
+        for (size_t begin = 0, end = 0; begin < corr_pages.size(); begin = end) {
+            Index index;
+            index.first = from;
+            index.last = to;
+            size_t cur_keys = 0;
+            auto compact_bins = [&]() {
+                size_t tot_u = 0;
+                #pragma omp parallel for num_threads(threads) reduction(+:tot_u) schedule(dynamic, 1)
+                for (size_t s = from; s < to; ++s) {
+                    auto& kv = index.bins[s].keys;
+                    std::sort(kv.begin(), kv.end());
+                    kv.erase(std::unique(kv.begin(), kv.end()), kv.end());
+                    tot_u += kv.size();
+                }
+                cur_keys = tot_u;
+            };
+            while (end < corr_pages.size()) {
+                size_t b_beg = end, batch_ev = 0;
+                std::array<size_t, Index::shards> base_sz{}, add_sz{};
+                for (size_t s = from; s < to; ++s) base_sz[s] = index.bins[s].keys.size();
+                do {
+                    auto& d = data[end];
+                    if (end != b_beg && batch_ev + d.events > max_raw_batch) break;
+                    batch_ev += d.events;
+                    for (size_t s = from; s < to; ++s) {
+                        const size_t st = base_sz[s] + add_sz[s];
+                        add_sz[s] += d.first[s];
+                        d.first[s] = st;
+                    }
+                    ++end;
+                } while (end < corr_pages.size() && batch_ev < max_raw_batch);
+                if (batch_ev > 0) {
+                    for (size_t s = from; s < to; ++s) index.bins[s].keys.resize(base_sz[s] + add_sz[s]);
+                    #pragma omp parallel for num_threads(threads) schedule(dynamic)
+                    for (size_t p = b_beg; p < end; ++p) data[p].replay(asked, [&](uint32_t, uint64_t h, int) {
+                        const size_t s = Index::shard(h);
+                        if (within(s)) index.bins[s].keys[data[p].first[s]++] = h & Index::shard_mask;
+                    });
+                    cur_keys += batch_ev;
+                    compact_bins();
+                    if (cur_keys >= word_budget) break;
                 }
             }
-        }
-        #pragma omp parallel num_threads(threads)
-        {
-            std::vector<uint8_t> raw_2b;
-            #pragma omp for schedule(dynamic)
-            for (size_t p = 0; p < raw_pages.size(); ++p) for (uint32_t r : raw_pages[p]) {
-                const uint8_t* ptr = raw.raw_2bit_ptr(r, raw_2b);
-                index.observe_packed_2bit(ptr, raw.meta[r].len, uint64_t(r) + 1);
+            if (cur_keys == 0) continue;
+            for (size_t s = from; s < to; ++s) index.bins[s].keys.shrink_to_fit();
+            carina::trim_heap();
+            #pragma omp parallel for num_threads(threads) schedule(dynamic)
+            for (size_t s = from; s < to; ++s) index.bins[s].finish(raw.size());
+            size_t n_unique = 0;
+            for (size_t s = from; s < to; ++s) n_unique += index.bins[s].keys.size();
+            size_t bf_w = Index::kBfWords;
+            if (n_unique > Index::kBfWords * 32u) { while (bf_w < Index::kMaxBfWords && bf_w * 8u < n_unique) bf_w <<= 1; }
+            index.bf_mask = bf_w - 1u;
+            index.changed_bf.assign(bf_w, 0ULL);
+            #pragma omp parallel for num_threads(threads) schedule(dynamic)
+            for (size_t s = from; s < to; ++s) {
+                const auto& b = index.bins[s];
+                for (size_t g = 0; g + 1 < b.groups.size(); ++g) {
+                    for (size_t i = b.groups[g].start; i < b.groups[g + 1].start; ++i) {
+                        const uint64_t full_h = (uint64_t(s) << Index::width) | (uint64_t(g) << b.shift) | (b.keys[i] & b.mask);
+                        __atomic_fetch_or(&index.changed_bf[(full_h >> 24) & index.bf_mask], Index::bf_mask3(full_h), __ATOMIC_RELAXED);
+                    }
+                }
             }
+            #pragma omp parallel num_threads(threads)
+            {
+                std::vector<uint8_t> raw_2b;
+                #pragma omp for schedule(dynamic)
+                for (size_t p = 0; p < raw_pages.size(); ++p) for (uint32_t r : raw_pages[p]) {
+                    const uint8_t* ptr = raw.raw_2bit_ptr(r, raw_2b);
+                    index.observe_packed_2bit(ptr, raw.meta[r].len, uint64_t(r) + 1);
+                }
+            }
+            #pragma omp parallel num_threads(threads)
+            {
+                std::vector<uint64_t> alone; // words of a read that no other has
+                uint32_t of = 0;
+                auto count = [&] {
+                    if (alone.empty()) return;
+                    std::sort(alone.begin(), alone.end());
+                    for (size_t i = 0, j = 0; i < alone.size(); i = j) {
+                        while (j < alone.size() && alone[j] == alone[i]) ++j;
+                        taken[of].squares += (double)(j - i) * (double)(j - i);
+                        taken[of].most = std::max(taken[of].most, (double)(j - i));
+                    }
+                    alone.clear();
+                };
+                #pragma omp for schedule(dynamic)
+                for (size_t p = begin; p < end; ++p) {
+                    data[p].replay(asked, [&](uint32_t i, uint64_t h, int sign) {
+                        if (!within(Index::shard(h))) return;
+                        const uint32_t ri = raw_ids ? (*raw_ids)[i] : i;
+                        if (!index.unsupported(h, uint64_t(ri) + 1)) return;
+                        loss[i] += sign;
+                        if (to == Index::shards) return;
+                        if (i != of) { count(); of = i; }
+                        alone.push_back(h);
+                    });
+                    count();
+                }
+            }
+            if (to == Index::shards) for (size_t p = begin; p < end; ++p) data[p] = {};
         }
-        #pragma omp parallel for num_threads(threads) schedule(dynamic)
-        for (size_t p = begin; p < end; ++p) {
-            data[p].replay([&](uint32_t i, uint64_t h, int sign) {
-                const uint32_t ri = raw_ids ? (*raw_ids)[i] : i;
-                if (index.unsupported(h, uint64_t(ri) + 1)) loss[i] += sign;
-            });
-            data[p] = {};
+        if (to < Index::shards) for (size_t i = 0; i < done.size(); ++i) {
+            const double t = std::abs((double)loss[i]);
+            done[i] |= t * t > 2.0 * unlikely * (taken[i].squares + taken[i].most * t / 3.0);
         }
     }
     raw.release_page_cache();

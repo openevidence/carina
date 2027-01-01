@@ -8,6 +8,7 @@
 #include "carina/v10/read_breaks.hpp"
 #include "carina/v10/same_place.hpp"
 #include "carina/v10/site_law.hpp"
+#include "carina/v10/site_company.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -294,6 +295,8 @@ struct AlnScratchV10 {
     struct Part { int a0, b0, a1, b1, least, most, low, high; }; // of both reads; how far its gaps can be moved; its diagonals
     std::vector<Part> parts;
     std::vector<char> of_u, of_v; // letters of their runs
+    struct Between { int u0, u1, v0, v1, same, other; };
+    std::vector<Between> between; // what lies between seeds: where it is in both reads, and how many runs of it are the same or not
 };
 
 static inline void append_cigar_v10(std::vector<uint32_t>& cigar, uint32_t op, uint32_t len) {
@@ -887,6 +890,36 @@ static inline void xdrop_end_v10(
     }
 }
 
+// Of sequences that have nothing to do with each other so many runs are the same in the best alignment.
+static inline double same_by_chance() {
+    static const double share = [] {
+        AlnScratchV10 sc;
+        std::vector<uint32_t> cigar;
+        int same = 0, other = 0, lost = 0;
+        uint64_t x = 1;
+        auto any = [&](size_t n) { std::string s; for (unsigned b = 0; s.size() < n; s += carina::code2base((uint8_t)b)) b = (b + 1 + (unsigned)((x = carina::splitmix64(x)) % 3)) & 3u; return s; };
+        for (int time = 0; time < 64; ++time) {
+            const std::string a = any(512), b = any(512);
+            cigar.clear();
+            banded_nw_v10(a.data(), (int)a.size(), b.data(), (int)b.size(), 64, cigar, same, other, lost, sc);
+        }
+        return (double)same / (double)(same + other + lost);
+    }();
+    return share;
+}
+
+// Two reads have the same seeds on either side of a stretch, and as much between them. That need not be the same sequence: an inversion, or
+// one transposon in place of another, leaves no gap. Is what lies there between two seeds (the i-th of `between`) rather what any two
+// sequences have in common than what these two have elsewhere between their seeds? `errors`: what to expect if there is nothing else.
+// So surely that it is not by chance `among` so many pairs of reads.
+static inline bool unrelated(const AlnScratchV10& sc, size_t i, int seed, double errors, size_t among) {
+    double other = errors * (double)seed, all = (double)seed;
+    for (size_t k = 0; k < sc.between.size(); ++k) if (k != i) { other += sc.between[k].other; all += sc.between[k].same + sc.between[k].other; }
+    const double wrong = other / all, chance = same_by_chance();
+    if (!(1.0 - wrong > chance)) return false; // it cannot be told
+    return (double)sc.between[i].same * std::log((1.0 - wrong) / chance) + (double)sc.between[i].other * std::log(wrong / (1.0 - chance)) < -std::log((double)(among * sc.between.size()));
+}
+
 // Can an alignment go on from one seed to the next, which is so much further in either read?
 static inline bool seeds_follow(int du, int dv) {
     constexpr int kMaxChainGap = 12000; // max span between consecutive PSV anchors
@@ -968,6 +1001,7 @@ static inline bool align_rle_pair_v10(
     carina_ext::FastAln& out,
     AlnScratchV10& sc
 ) {
+    sc.between.clear();
     if (raw_anc.empty()) return false;
 
     // O(L) exact-diagonal fast path (bypasses chaining DP and X-drop for >80% of HiFi pairs
@@ -1055,10 +1089,12 @@ static inline bool align_rle_pair_v10(
         if (du > 0 || dv > 0) {
             int eb = std::abs(du - dv) + 16 + (int)(2.5 * max_err_tol * (double)std::max(du, dv));
             eb = std::max(16, std::min(eb, 128));
+            const int same = n_match, other = n_sub + n_indel;
             if (!banded_nw_v10(RU.bases.data() + cur_u, du, RV.bases.data() + cur_v, dv,
                                eb, out.cigar, n_match, n_sub, n_indel, sc)) {
                 return false;
             }
+            if (std::min(du, dv) >= K_seed) sc.between.push_back({cur_u, au, cur_v, av, n_match - same, n_sub + n_indel - other});
             cur_u = au;
             cur_v = av;
         }
@@ -1164,6 +1200,7 @@ static inline bool align_axes(const carina::RLESeq& a, const carina::RLESeq& b,
                               std::vector<std::pair<int32_t,int32_t>>& anchors,
                               int seed, int min_length, double max_error,
                               carina_ext::FastAln& out, AlnScratchV10& sc) {
+    sc.between.clear();
     if (end == first + 1 && axes[first].count >= 2 &&
         align_diagonal(a, b, -axes[first].diag(), min_length, out)) return true;
     axes.expand(first, end, anchors);
@@ -1231,13 +1268,10 @@ struct InfoSiteScratch {
     std::vector<uint64_t> sets;        // of every minor: the reads that show it, and those over its place
     std::vector<double> rate;          // of every read: ln of its error rate against the mean of all reads
     std::vector<double> mean, bad;     // of every minor: the mean rate of the reads over the place (ln); how much more than these the reads err that show it
+    std::vector<double> odds, order;   // of every minor: the evidence that it is a variant if nothing is known of the others
     std::vector<double> rare;          // of every minor: the most evidence that it could be (SiteLaw::rarity)
     std::vector<const SiteLaw*> laws;
-    std::vector<uint32_t> telling;     // those that could be more than the least that counts
-    std::vector<uint32_t> often;       // of these, the ones that many of the reads show; of every read, the others that it shows
-    std::vector<std::vector<uint32_t>> seldom;
-    std::vector<uint16_t> together;    // of every minor: how many of some reads show it
-    std::vector<uint32_t> related;
+    SiteCompany telling;               // those that could be more than the least that counts
     std::vector<uint64_t> read_key;   // of every read, from its alignment: for draws
     std::vector<std::pair<double, uint32_t>> draws;
 
@@ -1616,37 +1650,53 @@ static inline int screen_informative_sites_v10(
     // 2. Which of them tell copies apart? The other places at which the reads split in a way that fits count together.
     auto repeat_of = [&](const InfoSiteScratch::Minor& m) { return (size_t)differ->places[m.place - sc.places.size()].repeat; };
     auto law_of = [&](const InfoSiteScratch::Minor& m) -> const SiteLaw& { return m.allele == InfoSiteScratch::kLength ? lengths->of[repeat_of(m)] : law; };
+    // Places less than a seed apart count as one: so a read has no more than Lu / apart of them. Where errors make many more look like
+    // variants, all are taken that errors do not explain, and of the others those that they explain the least, as many of the bases and as
+    // many of the lengths as a read has room for. The rest are looked at again in the next round, when there are fewer errors. What the laws
+    // are learned from is all there is: of the likeliest ones only most would seem to be variants.
+    if (purpose == Sites::kUse) {
+        const auto most = (size_t)(Lu / std::max(1, apart)) + 1;
+        std::vector<double>& odds = sc.odds;
+        std::vector<double>& order = sc.order;
+        odds.resize(sc.minors.size());
+        std::array<double, 2> least{-HUGE_VAL, -HUGE_VAL};
+        for (const bool of_lengths : {false, true}) {
+            order.clear();
+            for (size_t x = 0; x < sc.minors.size(); ++x) {
+                const auto& m = sc.minors[x];
+                if ((m.allele == InfoSiteScratch::kLength) != of_lengths) continue;
+                odds[x] = law_of(m).evidence(m.counts, 0, 0.0, sc.bad[x], sc.mean[x]);
+                order.push_back(odds[x]);
+            }
+            if (order.size() <= most) continue;
+            std::nth_element(order.begin(), order.begin() + (std::ptrdiff_t)most, order.end(), std::greater<>());
+            least[of_lengths] = std::nextafter(order[most], HUGE_VAL);
+        }
+        size_t kept = 0;
+        for (size_t x = 0; x < sc.minors.size(); ++x) {
+            if (!(odds[x] > 0.0) && odds[x] < least[sc.minors[x].allele == InfoSiteScratch::kLength]) continue;
+            if (kept != x) {
+                sc.minors[kept] = sc.minors[x];
+                sc.mean[kept] = sc.mean[x];
+                sc.bad[kept] = sc.bad[x];
+                std::copy_n(&sc.sets[2 * x * words], 2 * words, &sc.sets[2 * kept * words]);
+            }
+            ++kept;
+        }
+        sc.minors.resize(kept);
+    }
     sc.rare.clear();
     sc.laws.clear();
-    sc.telling.clear(); // of the others only these can tell anything: where reads err often, few of all the places that several of them err at
-    for (const auto& m : sc.minors) {
-        sc.laws.push_back(&law_of(m));
-        sc.rare.push_back(law_of(m).rarity(m.counts));
-        AlleleCounts good = m.counts; // of the other allele, which counts where few of the reads over a second place show it, the qualities are not asked
-        good.doubt = std::min(good.doubt, 0.0f);
-        if (law_of(m).rarity(good) > reach) sc.telling.push_back((uint32_t)sc.rare.size() - 1u);
-    }
+    sc.telling.begin(R);
     // Another place can fit since the same reads show the one and the other, or since none does. Where few show either, the latter is
     // so by chance too often: of n reads k and l are different ones with a chance of about e^(-k l / n). Then two have to be the same.
     auto few = [&](int shown, int reads) { return 3 * shown <= reads && (double)shown * (double)shown <= reach * (double)reads; };
-    sc.often.clear();
-    sc.seldom.resize(std::max(sc.seldom.size(), R));
-    for (auto& of : sc.seldom) of.clear();
-    sc.together.assign(sc.minors.size(), 0);
-    for (const uint32_t y : sc.telling) {
-        if (few(sc.minors[y].counts.shown, sc.minors[y].counts.reads)) each(2 * y, [&](size_t r) { sc.seldom[r].push_back(y); });
-        else sc.often.push_back(y);
+    for (const auto& m : sc.minors) {
+        sc.laws.push_back(&law_of(m));
+        sc.rare.push_back(law_of(m).rarity(m.counts));
+        sc.telling.add((uint32_t)sc.rare.size() - 1u, few(m.counts.shown, m.counts.reads), sc.laws.back(), m.counts, sc.rare.back(), reach);
     }
-    auto may_fit = [&](size_t set, int shown, int reads) -> const std::vector<uint32_t>& { // in their order
-        if (!few(shown, reads)) return sc.telling;
-        sc.related = sc.often;
-        each(set, [&](size_t r) { for (const uint32_t y : sc.seldom[r]) if (++sc.together[y] == 2) sc.related.push_back(y); });
-        each(set, [&](size_t r) { for (const uint32_t y : sc.seldom[r]) sc.together[y] = 0; });
-        const auto more = sc.related.begin() + (std::ptrdiff_t)sc.often.size();
-        std::sort(more, sc.related.end());
-        std::inplace_merge(sc.related.begin(), more, sc.related.end());
-        return sc.related;
-    };
+    sc.telling.end(sc.sets);
     // The other places at which the reads split in a way that fits, and the evidence of these: all, or until it is `enough`.
     struct Company { int others = 0; double nats = 0.0; };
     auto company_of = [&](size_t with, size_t over, const AlleleCounts& c, int32_t at, const auto& enough) {
@@ -1654,12 +1704,14 @@ static inline int screen_informative_sites_v10(
         Company all;
         double one = 0.0;
         int32_t from = INT32_MIN / 2;
-        for (const uint32_t y : may_fit(with, c.shown, c.reads)) {
+        for (const uint32_t y : sc.telling.of(mine, few(c.shown, c.reads), sc.sets, reach)) {
             const auto& other = sc.minors[y];
             if (std::abs(other.u_tok - at) < apart) continue;
-            if (other.u_tok - from >= apart) { from = other.u_tok; all.nats += one; all.others += one > 0.0; one = 0.0; }
-            const double fit = sc.laws[y]->fits(mine, {&sc.sets[2 * y * words], &sc.sets[(2 * y + 1) * words], sc.mean[y], other.counts.doubt, sc.rare[y], other.counts.kind}, rate, reach + one) - reach;
-            if (!(fit > one)) continue;
+            const bool next = other.u_tok - from >= apart; // or it may be part of what fitted before
+            const double before = next ? 0.0 : one;
+            const double fit = sc.laws[y]->fits(mine, {&sc.sets[2 * y * words], &sc.sets[(2 * y + 1) * words], sc.mean[y], other.counts.doubt, sc.rare[y], other.counts.kind}, rate, reach + before) - reach;
+            if (!(fit > before)) continue;
+            if (next) { from = other.u_tok; all.nats += one; all.others += one > 0.0; }
             one = fit;
             if (enough(all.others + 1, all.nats + one)) break;
         }
@@ -1980,35 +2032,50 @@ static inline EcStats run_hap_ec(
         bool due = true;      // is it to be looked at again?
     };
     std::vector<Look> looks(N);
+    const WordChance chance = word_chance(store);
     FirstReading first;                // what was read where the reads have been changed
     SiteLaw sites, bases;              // and what it looks like at places where copies may differ, and within one copy
     LengthLaws lengths;                // and where reads differ in length
     uint64_t before[2] = {~0ULL, ~0ULL}; // reads that the last two rounds changed
     for (int round = 0; ; ++round) {
         const auto tr0 = std::chrono::steady_clock::now();
-        const HpcSeedParams sp = calibrate_hpc_seed(store.total_rle_bases, cur_eps, 51);
+        HpcSeedParams sp = calibrate_hpc_seed(store.total_rle_bases, cur_eps, 51, chance);
         HpcIndex idx;
         if (!idx.build_from_reads(store, sp.K, sp.W, tmp_dir + "/ec_idx_r" + std::to_string(round), n_threads)) {
             std::cerr << "[ERROR] Failed building v10 EC HpcIndex\n";
             st.ok = false;
             return st;
         }
-        const double t_idx = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
         cur_eps = estimate_emp_eps_hpc(store, idx, n_threads, cur_eps);
+        // Where hardly any word is read right, too few errors are seen before there is an index. Then the seeds have to be denser.
+        if (const HpcSeedParams denser = calibrate_hpc_seed(store.total_rle_bases, cur_eps, 51, chance); round == 0 && denser.W < sp.W) {
+            sp = denser;
+            idx.clear();
+            if (!idx.build_from_reads(store, sp.K, sp.W, tmp_dir + "/ec_idx_r0", n_threads)) {
+                std::cerr << "[ERROR] Failed building v10 EC HpcIndex\n";
+                st.ok = false;
+                return st;
+            }
+        }
+        const double t_idx = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
 
         const double over = (double)idx.med_occ; // reads over a typical place
         constexpr int kTileSize = 2000;
         auto tiles = [](int length) { return std::max(1, (length + kTileSize - 1) / kTileSize); };
         const int max_cands = std::max(100, (int)std::ceil(4.0 * (double)idx.med_occ));
-        const int max_nbs = std::max(36, std::min(56, (int)idx.med_occ));
+        // As long as most seeds have an error reads are only corrected so far that the next round can compare them: for that kEnough others are
+        // enough, twelve for each of two copies.
+        constexpr int kEnough = 24;
+        const bool mostly_wrong = std::pow(1.0 - cur_eps, sp.K) < 0.5;
+        const int max_nbs = mostly_wrong ? kEnough : std::max(36, std::min(56, (int)idx.med_occ));
         uint32_t longest = 0;
         for (const auto& m : store.meta) longest = std::max(longest, m.rle_len);
         const int most = std::min(max_cands, max_nbs + 3 * tiles((int)longest)); // neighbours of any read
-        const int tile_cap = std::max(24, std::min(36, (int)idx.med_occ));
+        const int tile_cap = mostly_wrong ? kEnough : std::max(24, std::min(36, (int)idx.med_occ));
 
         std::cerr << "[CARINA-V10-EC] R" << (round + 1) << " idx " << std::fixed << std::setprecision(2) << t_idx
                   << "s (K=" << sp.K << " W=" << sp.W << " S=" << (idx.sketch_mask + 1ULL)
-                  << " again=" << idx.seen_again << " med=" << idx.med_occ << " t0max=" << idx.tier0_max
+                  << " again=" << idx.seen_again << " from=" << idx.min_tier0 << " med=" << idx.med_occ << " t0max=" << idx.tier0_max
                   << " keys=" << idx.total_kept_keys << " post=" << idx.total_kept_postings
                   << " eps=" << std::scientific << std::setprecision(2) << cur_eps << std::fixed << ")\n";
 
@@ -2056,9 +2123,10 @@ static inline EcStats run_hap_ec(
         BreakLaw breaks; // and which reads are wrong from some place on
         const uint32_t n_batches = (N + kBatchReads - 1u) / kBatchReads;
         constexpr uint64_t kLearnRuns = 1ULL << 20;
-        // Canonical initial-error Poisson event-budget law (`init_eps` fixed from raw spectrum, 1/4 convergence schedule after R1):
-        // Scales the learning budget inversely with initial error rate so low-error and noisy reads both observe an equal expected error-event count.
-        const uint64_t base_learn = std::max<uint64_t>(16ULL * kLearnRuns, (uint64_t)((double)(1ULL << 12) / std::max(init_eps, 1e-5)));
+        // Errors are learned from a number of them (kLearnErrors), whatever the rate at which reads err (`init_eps`, of the reads as they are).
+        // From more reads than that only where they show few errors, for the sake of the variants; a quarter is enough after the first round.
+        constexpr double kLearnErrors = (double)(1ULL << 17), kLeastErrors = (double)(1ULL << 12);
+        const uint64_t base_learn = std::max({kLearnRuns, (uint64_t)(kLeastErrors / std::max(init_eps, 1e-5)), (uint64_t)std::min(16.0 * (double)kLearnRuns, kLearnErrors / init_eps)});
         const uint64_t learn_runs = (round == 0) ? base_learn : (base_learn >> 2);
         std::vector<uint32_t> v_rle_thap(N);
         for (uint32_t r = 0; r < N; ++r) v_rle_thap[r] = (store.meta[r].rle_len & 0x3FFFFFFFu) | ((uint32_t)(store.meta[r].trio_hap & 3u) << 30);
@@ -2066,6 +2134,7 @@ static inline EcStats run_hap_ec(
         const uint32_t to_learn = round == 0 ? 3u : 2u; // whole-store single-barrier learning passes before batch correction
         std::vector<uint32_t> learn_uids;
         for (uint32_t u = 0; u < N; ++u) if (store.meta[u].h.h1 % once == 0ULL && store.meta[u].rle_len >= 250u) learn_uids.push_back(u);
+        double t_learn = 0.0;
         for (uint32_t pass = 0; pass < to_learn + n_batches; ++pass) {
             if (pass == to_learn) std::vector<uint32_t>().swap(learn_uids);
             const Sites purpose = pass == 0u ? Sites::kLearnCounts : pass == 1u ? Sites::kLearnCompany : pass < to_learn ? Sites::kLearnChance : Sites::kUse;
@@ -2082,6 +2151,7 @@ static inline EcStats run_hap_ec(
                 at_sites = {};
                 at_lengths = {};
             }
+            if (pass == to_learn) t_learn = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count() - t_idx;
             if (to_learn == 3u && pass == 3u) { sites.learn_chance(at_sites); lengths.learn_chance(at_lengths); }
             const uint32_t b0 = learning ? 0u : (pass - to_learn) * kBatchReads;
             const uint32_t b1 = learning ? N : std::min(N, b0 + kBatchReads);
@@ -2104,7 +2174,7 @@ static inline EcStats run_hap_ec(
                 HitAxes hits;
                 struct Cand {
                     int64_t same;  // evidence that both reads are from the same place (SamePlace)
-                    double worth;  // these odds times the length of the stretch that both should cover (ln)
+                    double worth;  // these odds times the length of the stretch that both should cover (ln), if they do
                     int nh;
                     uint32_t v;
                     uint8_t rc;
@@ -2119,6 +2189,13 @@ static inline EcStats run_hap_ec(
                 AlnScratchV10 asc;
                 std::vector<carina_ext::FastAln> nbs;
                 std::vector<carina::RLESeq> nb_rles;
+                struct Strange { int ni; size_t cand; AlnScratchV10::Between at; }; // a stretch of another read that seems to be something else
+                struct Split { int ni; size_t beg, end; AlnScratchV10::Between at; };
+                std::vector<Strange> strange;
+                std::vector<Split> splits;
+                std::vector<AlnScratchV10::Between> parts;
+                carina_ext::FastAln unsplit, piece;
+                int32_t upto = 0;
                 InfoSiteScratch isc;
 
                 // Reusable per-read consensus buffers (zero per-read heap churn).
@@ -2247,10 +2324,20 @@ static inline EcStats run_hap_ec(
                             // What the laws are learned from owes nothing to them: there the number of seeds in common counts. Near its
                             // ends a read may have other seeds.
                             const int64_t same = learning ? nh : (int64_t)selection.sum + place.none(from > 0 ? from + sp.W : 0, to < Lu ? to - sp.W : Lu);
-                            if ((nh >= 3 || same > 0) && std::tie(same, nh) > std::tie(best_c.same, best_c.nh)) best_c = {same, (learning ? (double)nh : place.nats(same)) + std::log((double)std::max(1, to - from)), nh, hv, hrc, umin, umax, i, j};
+                            if ((nh >= 3 || same > 0) && std::tie(same, nh) > std::tie(best_c.same, best_c.nh)) best_c = {same, (learning ? (double)nh : place.nats(same)) + std::log((double)std::max(1, to - from)) + place.from_here(from, umin, umax + sp.K, to), nh, hv, hrc, umin, umax, i, j};
                             i = j;
                         }
-                        if (best_c.nh > 0) cands.push_back(best_c);
+                        if (best_c.nh == 0) continue;
+                        // A read lies over a place only once. Where copies of a sequence stand side by side the other way round, it seems to do
+                        // so on either strand. (If one strand of a molecule was read after the other, they lie over different parts.)
+                        if (!cands.empty() && cands.back().v == hv) {
+                            Cand& o = cands.back();
+                            if (2 * (std::min(o.umax, best_c.umax) - std::max(o.umin, best_c.umin)) > std::min(o.umax - o.umin, best_c.umax - best_c.umin)) {
+                                if (std::tie(best_c.same, best_c.nh) > std::tie(o.same, o.nh)) o = best_c;
+                                continue;
+                            }
+                        }
+                        cands.push_back(best_c);
                     }
                     if (cands.empty()) {
                         copy(bi, u);
@@ -2268,6 +2355,7 @@ static inline EcStats run_hap_ec(
                     const int hard_nb_cap = max_nbs + 3 * n_tiles;
                     const int max_cands_u = std::min(max_cands, std::max(100, 3 * hard_nb_cap));
                     int attempted = 0;
+                    strange.clear();
                     for (auto at = cands.begin(); at != elsewhere; ++at) {
                         Cand& c = *at;
                         const int t0i = std::max(0, std::min(c.umin / kTileSize, n_tiles - 1));
@@ -2294,8 +2382,66 @@ static inline EcStats run_hap_ec(
                             const int at0 = std::max(0, std::min(cur_aln.u_beg / kTileSize, n_tiles - 1));
                             const int at1 = std::max(0, std::min((cur_aln.u_end - 1) / kTileSize, n_tiles - 1));
                             for (int t = at0; t <= at1; ++t) tcnt[(size_t)t]++;
+                            for (size_t k = 0; k < asc.between.size(); ++k) if (unrelated(asc, k, sp.K, pair_err, cands.size())) strange.push_back({n_used, (size_t)(at - cands.begin()), asc.between[k]});
                             if (++n_used >= hard_nb_cap) break;
                         }
+                    }
+                    // Where another read seems to have something else in the middle, one of the two is garbled there, or they are of two copies
+                    // that differ so much. It is the other one or a second copy if enough reads go on with this one there. What the other has on
+                    // either side still counts, each for itself; what it has between says nothing about the read, and if many have the same
+                    // there, they would seem to agree.
+                    for (size_t k = 0, k2 = 0; k < strange.size(); k = k2) {
+                        while (k2 < strange.size() && strange[k2].ni == strange[k].ni) ++k2;
+                        // So many go on with it at the average place of the stretch.
+                        auto confirmed = [&](const AlnScratchV10::Between& x) {
+                            int64_t runs = 0;
+                            auto over = [&](int ni) { return (int64_t)std::max(0, std::min(nbs[(size_t)ni].u_end, x.u1) - std::max(nbs[(size_t)ni].u_beg, x.u0)); };
+                            for (int ni = 0; ni < n_used; ++ni) runs += over(ni);
+                            for (int q = 0, last = -1; q < (int)strange.size(); ++q) {
+                                const auto& s = strange[(size_t)q];
+                                if (s.ni != last && s.at.u0 < x.u1 && s.at.u1 > x.u0) runs -= over(last = s.ni);
+                            }
+                            return runs >= (int64_t)(kMinReads - 1) * (x.u1 - x.u0);
+                        };
+                        parts.clear();
+                        AlnScratchV10::Between part{0, INT32_MAX, 0, INT32_MAX, 0, 0}; // from here to there, in both reads
+                        for (size_t q = k; q < k2; ++q) if (confirmed(strange[q].at)) {
+                            part.u1 = strange[q].at.u0; part.v1 = strange[q].at.v0;
+                            parts.push_back(part);
+                            part.u0 = strange[q].at.u1; part.v0 = strange[q].at.v1;
+                        }
+                        if (parts.empty()) continue;
+                        part.u1 = part.v1 = INT32_MAX;
+                        parts.push_back(part);
+                        const Cand& c = cands[strange[k].cand];
+                        for (const auto& p : parts) splits.push_back({strange[k].ni, c.beg, c.end, p});
+                    }
+                    for (size_t k = 0; k < splits.size(); ++k) {
+                        const auto& s = splits[k];
+                        const auto ni = (size_t)s.ni;
+                        if (k == 0 || splits[k - 1].ni != s.ni) { unsplit = nbs[ni]; nbs[ni].u_beg = nbs[ni].u_end = 0; nbs[ni].cigar.clear(); }
+                        hits.expand(s.beg, s.end, anc);
+                        std::erase_if(anc, [&](const auto& a) { return a.first < s.at.u0 || a.second < s.at.v0 || a.first > s.at.u1 - sp.K || a.second > s.at.v1 - sp.K; });
+                        if (!align_rle_pair_v10(RU, nb_rles[ni], anc, sp.K, kShortest, pair_err, piece, asc)) continue;
+                        piece.v = unsplit.v;
+                        piece.rc = unsplit.rc;
+                        if (nbs[ni].cigar.empty()) { upto = piece.u_end; std::swap(nbs[ni], piece); continue; }
+                        if (piece.u_beg < std::exchange(upto, std::max(upto, piece.u_end))) continue; // after all the alignment goes on
+                        if ((size_t)n_used == nb_rles.size()) nb_rles.emplace_back();
+                        if ((size_t)n_used == nbs.size()) nbs.emplace_back();
+                        nb_rles[(size_t)n_used] = nb_rles[ni];
+                        nb_rles[(size_t)n_used].quality = store.quality(unsplit.v, unsplit.rc != 0u, nb_rles[(size_t)n_used].quality_buf);
+                        std::swap(nbs[(size_t)n_used++], piece);
+                    }
+                    if (!splits.empty()) {
+                        int left = 0;
+                        for (int ni = 0; ni < n_used; ++ni) {
+                            if (nbs[(size_t)ni].cigar.empty()) continue;
+                            if (left != ni) { std::swap(nbs[(size_t)left], nbs[(size_t)ni]); std::swap(nb_rles[(size_t)left], nb_rles[(size_t)ni]); }
+                            ++left;
+                        }
+                        n_used = left;
+                        splits.clear();
                     }
                     if (n_used < 2) {
                         copy(bi, u);
@@ -2849,7 +2995,7 @@ static inline EcStats run_hap_ec(
             due += l.due;
         }
         std::cerr << "[CARINA-V10-EC] R" << (round + 1) << " done in "
-                  << std::fixed << std::setprecision(2) << dt_r << "s | edit_bp=" << round_changed
+                  << std::fixed << std::setprecision(2) << dt_r << "s (learned in " << t_learn << "s) | edit_bp=" << round_changed
                   << " (" << std::setprecision(5) << (frac_chg * 100.0) << "%) | r_edit=" << round_reads_edited
                   << " (hpc=" << round_hpc_reads_edited << ") cut=" << round_cut << " (wrong per Mb inside, near ends, turns; copies differ: " << std::fixed << std::setprecision(1) << breaks.per_million()[0] << ", " << breaks.per_million()[1] << ", " << breaks.per_million()[2] << "; " << breaks.per_million()[3] << ") skip=" << round_skipped << " due=" << due << " back=" << round_back << " | info=" << round_info
                   << " | judged_again=" << round_again << " | variants=" << std::scientific << std::setprecision(1) << sites.variants()

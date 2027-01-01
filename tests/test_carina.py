@@ -1635,6 +1635,40 @@ def test_noisy_chr_beside_high_copy_plasmid(tmp_path: Path) -> None:
     assert abs(res.total_bp - (len(chr_seq) + len(pls_seq))) <= 2000
 
 
+def test_noisy_reads_around_insertion_elements(tmp_path: Path) -> None:
+    """Every seventh base of the reads is wrong, and an insertion element stands at ten places on either strand. One circle comes out, and
+    no part of it is replaced by what is somewhere else: that no second read has a word is no sign of an error here."""
+    rng = np.random.default_rng(2718)
+    element = _rand_dna(rng, 1300)
+    genome = _rand_dna(rng, 30000) + "".join(
+        (element if k % 2 else _revcomp(element)) + _rand_dna(rng, int(rng.integers(2500, 4500))) for k in range(10)
+    )
+    around = genome + genome
+    reads = []
+    for i in range(int(60 * len(genome) / 7000)):
+        at, length = int(rng.integers(len(genome))), int(rng.integers(5000, 9000))
+        shown = []
+        for c, p, x in zip(around[at : at + length], rng.random(length), rng.integers(4, size=length)):
+            if p < 0.080:
+                shown.append("ACGT"[x])  # most errors are insertions
+            elif p < 0.115:
+                continue
+            shown.append("ACGT"[x] if 0.115 <= p < 0.140 else c)
+        read = "".join(shown)
+        reads.append((f"r{i}", _revcomp(read) if i % 2 else read, "5" * len(read)))
+    fq, out_fa = tmp_path / "elements.fq", tmp_path / "elements.fa"
+    _write_fq(fq, reads)
+    res = assemble(fq, out_fa, threads=4)
+    contigs = _read_ctgs(out_fa)
+    assert res.n_contigs == 1 and res.n_circular == 1, [len(c) for c in contigs]
+    words = {around[i : i + 31] for i in range(len(genome))}
+    words |= {_revcomp(w) for w in words}
+    contig = contigs[0] + contigs[0][:30]
+    wrong = sum(contig[i : i + 31] not in words for i in range(len(contigs[0])))
+    missing = len({min(w, _revcomp(w)) for w in words} - {min(contig[i : i + 31], _revcomp(contig[i : i + 31])) for i in range(len(contigs[0]))})
+    assert wrong < 31 * 20 and missing < 31 * 20, (wrong, missing)
+
+
 def test_long_repeat_7kbx10_bridged_under_saturation(tmp_path: Path) -> None:
     """Lognormal 12-kb reads bridging 7-kb dispersed repeats (>50% of mean read length) must survive Pre-EC
     saturation via their unique flanks and assemble into a single circular contig."""

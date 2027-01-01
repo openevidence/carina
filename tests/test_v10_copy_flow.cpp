@@ -1593,7 +1593,7 @@ static void test_walk_relocation_and_flow_bounds() {
         CopyFlowModel model(in, 1);
         CopyFlowSolution sol;
         sol.depth = 0.5; sol.locus = 0.5; sol.eps = 0.01; sol.alike = 1.0; sol.minor = 0.01; sol.low = 0.0; sol.stop = 0.01;
-        sol.share = {1.0}; sol.chimera = {0u};
+        sol.share = {1.0}; sol.relative = {1.0}; sol.chimera = {0u};
         sol.walks.copies = {1};
         const auto end = model.end_at(sol, 0);
         check(end.length >= 0.0 && std::isfinite(end.length), "copy_flow_end_length_nonnegative");
@@ -1635,7 +1635,7 @@ static void test_overflow_underflow_and_limit_guards() {
         CopyFlowModel m1(in1), m2(in2);
         CopyFlowSolution sol;
         sol.depth = 30.0; sol.locus = 30.0; sol.stop = 0.01;
-        sol.share = {1.0}; sol.chimera = {0}; sol.walks.copies = {1};
+        sol.share = {1.0}; sol.relative = {1.0}; sol.chimera = {0}; sol.walks.copies = {1};
         const double ec1 = m1.end_cost(sol, 0), ec2 = m2.end_cost(sol, 0);
         check(std::isfinite(ec1) && std::abs(ec1 - ec2) < 1e-12, "end_at ignores x.share==1.0 without NaN wipeout");
     }
@@ -1720,7 +1720,113 @@ static void test_high_depth_chromosome_beside_1x_fragmented_junk_terminates() {
     check(sol.depth > 60.0 && sol.depth < 140.0, "100x chromosome depth preserved beside 1x junk");
 }
 
+// Where cells grow fast the origin of replication is there three times as often as the terminus. The drift is learned from walks, and none is
+// where the coverage is uneven only from one read length to the next, or where a stretch is there half as often as the rest.
+static void test_depth_drifts_only_where_it_does() {
+    std::mt19937_64 rng(2026);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    int seen = 0, made_up = 0, off = 0;
+    for (int time = 0; time < 80; ++time) {
+        const size_t n = 60 + rng() % 200;
+        const int kind = time % 4; // 0: from the origin to the terminus and back; 1: even; 2: a third of it half as often; 3: so, but the walks do not know
+        std::vector<DepthField::Place> places;
+        std::vector<DepthField::Link> links;
+        std::vector<double> truth;
+        double at = 0.0, whole = 0.0;
+        std::vector<double> length;
+        std::vector<size_t> begin; // the end of each that comes first
+        for (size_t i = 0; i < n; ++i) { begin.push_back(2 * i + rng() % 2); length.push_back(std::exp(normal(rng))); whole += length.back(); }
+        for (size_t i = 0; i < n; ++i) {
+            const double middle = (at + 0.5 * length[i]) / whole, by_place = kind == 0 ? std::log(3.0) * std::abs(1.0 - 2.0 * middle) : kind >= 2 && middle > 0.3 && middle < 0.6 ? std::log(0.5) : 0.0;
+            at += length[i];
+            const double mean = 60.0 * length[i] * std::exp(by_place + 0.2 * normal(rng) / std::sqrt(length[i])), reads = (double)std::poisson_distribution<int>(mean)(rng);
+            truth.push_back(by_place);
+            places.push_back({reads, 60.0 * length[i] * (kind == 2 && by_place < 0.0 ? 0.5 : 1.0), length[i]}); // the walks know how often it is there
+            if (i > 0) links.push_back({begin[i - 1] ^ 1, begin[i], 0.5 * (length[i - 1] + length[i])});
+        }
+        const DepthField field(places, links, std::log(2.0 * 60.0 * whole + 2.0));
+        if (kind != 0) { made_up += field.gain > 0.0; continue; }
+        seen += field.gain > 0.0;
+        for (size_t i = 0; i < n; ++i) off += std::abs(field.ln[i] - truth[i]) > std::log(1.5);
+    }
+    check(seen == 20 && made_up == 0 && off == 0, "drift_only_where_it_is: seen in " + std::to_string(seen) + " of 20, made up " + std::to_string(made_up) + ", places off by half " + std::to_string(off));
+}
+
+// A chromosome with six copies of a repeat that no read spans at its longest is one circle whatever its cells were doing; and where the origin
+// is there three times as often its surroundings are not walked twice.
+static void test_growing_cells_have_one_chromosome() {
+    std::mt19937_64 rng(77);
+    int wrong = 0, drifted = 0;
+    std::string what;
+    for (const double ratio : {1.0, 3.0}) for (int time = 0; time < 2; ++time) {
+        const std::string repeat = rand_dna(rng, 5000);
+        std::string g;
+        for (int i = 0; i < 6; ++i) g += rand_dna(rng, 90000 + rng() % 30000) + mutate(rng, repeat, 0.002);
+        const size_t L = g.size();
+        const std::string ext = g + g.substr(0, 15000);
+        std::vector<std::string> reads;
+        std::uniform_real_distribution<double> u(0.0, 1.0);
+        for (double got = 0.0; got < 60.0 * (double)L; ) {
+            const size_t len = 7000 + rng() % 8001, a = rng() % L;
+            const double x = (double)((a + len / 2) % L) / (double)L;
+            if (u(rng) > std::pow(ratio, std::abs(1.0 - 2.0 * x)) / ratio) continue;
+            got += (double)len;
+            const std::string r = mutate(rng, ext.substr(a, len), 0.0005);
+            reads.push_back((rng() & 1) ? carina::revcomp_keep_n(r) : r);
+        }
+        carina_ext::TrioYakFilter none;
+        const auto o = assemble(reads, none);
+        const bool good = o.all_contigs.size() == 1 && o.n_circular == 1 && o.all_contigs[0].seq.size() + 3000 > L && o.all_contigs[0].seq.size() < L + 3000;
+        wrong += !good;
+        drifted += o.depth_drift > 0.0 && ratio == 1.0;
+        what += " " + std::to_string(o.all_contigs.size()) + "/" + std::to_string(o.n_circular);
+    }
+    check(wrong == 0 && drifted == 0, "growing_cells_have_one_chromosome: contigs/circles" + what + ", drift made up " + std::to_string(drifted));
+}
+
+// Three paralogs, each on both chromosomes of a pair, and no parent, contact or read ties one contig to another. Of each the two versions go
+// to different haplotypes. That is known from the words that these two alone have, in the same order; most words are in all six.
+static void test_alleles_of_paralogs_go_to_both_haplotypes() {
+    int wrong = 0, whole = 0;
+    std::string note;
+    for (int time = 0; time < 6; ++time) {
+        std::mt19937_64 rng(4100 + time);
+        const std::string first = rand_dna(rng, 90000), rest = rand_dna(rng, 420000);
+        std::vector<Molecule> g;
+        for (size_t p = 0; p < 4; ++p) {
+            // Who only balances the lengths of the haplotypes, the longest first, puts both versions of the second and the third together.
+            constexpr size_t kLengths[4][2] = {{90000, 50000}, {80000, 75000}, {60000, 58000}, {420000, 420000}};
+            const std::string one = p == 3 ? rest : mutate(rng, first, 0.006);
+            for (int h = 0; h < 2; ++h) g.push_back({mutate(rng, one, 0.002).substr(0, kLengths[p][h]), 18.0, false, h});
+        }
+        carina_ext::TrioYakFilter none;
+        const auto o = assemble(sequence(rng, g).reads, none);
+        std::vector<std::unordered_set<std::string>> words(g.size());
+        for (size_t m = 0; m < g.size(); ++m) for (size_t i = 0; i + 41 <= g[m].seq.size(); ++i) words[m].insert(g[m].seq.substr(i, 41));
+        std::array<std::array<size_t, 4>, 2> in{};
+        for (int f = 0; f < 2; ++f) for (const auto& c : f == 0 ? o.hap1_contigs : o.hap2_contigs) {
+            size_t best = 0, most = 0;
+            for (size_t m = 0; m < g.size(); ++m) {
+                size_t n = 0;
+                for (const std::string& s : {c.seq, carina::revcomp_keep_n(c.seq)}) for (size_t i = 0; i + 41 <= s.size(); i += 41) n += words[m].contains(s.substr(i, 41));
+                if (n > most) { most = n; best = m; }
+            }
+            in[(size_t)f][best / 2] += c.seq.size();
+        }
+        note += " " + std::to_string(o.all_contigs.size()) + ":";
+        for (size_t p = 0; p < 4; ++p) {
+            ++whole;
+            wrong += 2 * std::min(in[0][p], in[1][p]) < g[2 * p + 1].seq.size();
+            note += (p ? "," : "") + std::to_string(in[0][p]) + "/" + std::to_string(in[1][p]);
+        }
+    }
+    check(wrong == 0, "alleles_of_paralogs_go_to_both_haplotypes: both versions in one file " + std::to_string(wrong) + " of " + std::to_string(whole) + ";" + note);
+}
+
 int main() {
+    test_depth_drifts_only_where_it_does();
+    test_growing_cells_have_one_chromosome();
+    test_alleles_of_paralogs_go_to_both_haplotypes();
     test_solver_is_exact();
     test_solver_starts_from_the_last_solution();
     test_solver_has_no_orientation();

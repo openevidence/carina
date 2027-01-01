@@ -104,6 +104,7 @@ struct UnitigNode {
     int32_t copies = 0;          // times the genome walks it (0 = not solved yet)
     double found = 0.0, expected = 0.0; // reads on it, and how many these walks let expect
     LocusScale apart; // the depth at which its copies are counted, if its piece has one of its own
+    double relative = 1.0; // coverage of the place against the average (CopyFlowSolution)
     std::vector<int32_t> contigs; // once contigs are written: those it consists of (2 * contig + strand; < 0: not written)
     bool alive = true;
     bool duplicated = false;
@@ -199,7 +200,8 @@ struct StringGraphEngine {
     // The single-copy depth where a unitig is, and the total depth of a locus there.
     LocusScale scale_of(int32_t uid) const {
         const auto& own = unitigs[(size_t)uid].apart;
-        return own.depth > 0.0 ? own : LocusScale{flow_depth, locus_depth};
+        const double here = unitigs[(size_t)uid].relative;
+        return own.depth > 0.0 ? LocusScale{own.depth * here, own.locus * here} : LocusScale{flow_depth * here, locus_depth * here};
     }
 
     int32_t est_rle_to_bp(int32_t rle) const noexcept {
@@ -533,6 +535,7 @@ struct StringGraphEngine {
                     const double ws = w1 + w2;
                     A.mean_depth = (float)((A.mean_depth * w1 + B.mean_depth * w2) / ws);
                     A.mean_tot_depth = (float)((A.mean_tot_depth * w1 + B.mean_tot_depth * w2) / ws);
+                    A.relative = (A.relative * w1 + B.relative * w2) / ws;
                     A.mean_compat = (float)((A.mean_compat * w1 + B.mean_compat * w2) / ws);
                     if (A.mean_mocc > 0.0f && B.mean_mocc > 0.0f) {
                         A.mean_mocc = (float)std::exp((std::log((double)A.mean_mocc) * w1 + std::log((double)B.mean_mocc) * w2) / ws);
@@ -1419,10 +1422,10 @@ struct StringGraphEngine {
         // Contained reads, grouped by the set of unitigs that hold them. In whose own part do they lie?
         std::vector<double> half(2 * uid_of.size(), 0.0);
         for (const auto& e : in.edges) for (const int32_t v : {e.a, e.b ^ 1}) half[(size_t)v] = std::max(half[(size_t)v], 0.5 * e.overlap * mean_len);
-        struct Holder { int32_t unit; bool stands_in; };
+        struct Holder { int32_t unit; bool stands_in; int32_t on; };
         auto holder = [&](uint32_t container, int32_t middle) {
             const int32_t u = unit_of_read[container], on = at[container].first + (at[container].second ? (int32_t)store.meta[container].rle_len - middle : middle);
-            return Holder{u, (double)on < half[2 * (size_t)u + 1] || in.units[(size_t)u].length * mean_len - (double)on < half[2 * (size_t)u]};
+            return Holder{u, (double)on < half[2 * (size_t)u + 1] || in.units[(size_t)u].length * mean_len - (double)on < half[2 * (size_t)u], on};
         };
         auto less = [](const Holder& a, const Holder& b) { return std::tie(a.stands_in, a.unit) < std::tie(b.stands_in, b.unit); };
         std::vector<Holder> pool;
@@ -1453,7 +1456,10 @@ struct StringGraphEngine {
                     if (unit_of_read[cont[k].in] >= 0) lp.push_back(holder(cont[k].in, (int32_t)cont[k].middle));
                 }
                 if (lp.size() == beg) continue;
-                std::sort(lp.begin() + (ptrdiff_t)beg, lp.end(), [](const Holder& a, const Holder& b) { return std::tie(a.unit, a.stands_in) < std::tie(b.unit, b.stands_in); });
+                std::sort(lp.begin() + (ptrdiff_t)beg, lp.end(), [&](const Holder& a, const Holder& b) {
+                    auto to_end = [&](const Holder& h) { return std::min(h.on, (int32_t)std::llround(in.units[(size_t)h.unit].length * mean_len) - h.on); };
+                    return std::make_tuple(a.unit, a.stands_in, to_end(a)) < std::make_tuple(b.unit, b.stands_in, to_end(b));
+                });
                 lp.erase(std::unique(lp.begin() + (ptrdiff_t)beg, lp.end(), [](const Holder& a, const Holder& b) { return a.unit == b.unit; }), lp.end());
                 std::sort(lp.begin() + (ptrdiff_t)beg, lp.end(), less);
                 ls.push_back({beg, (uint32_t)lp.size()});
@@ -1492,6 +1498,21 @@ struct StringGraphEngine {
             }
         } else {
             std::sort(sets.begin(), sets.end(), order);
+        }
+        // How many reads have their middle in every read length of what is a unitig's own?
+        in.along.resize(uid_of.size());
+        auto mark = [&](size_t u, int32_t on, double read) {
+            const double first = half[2 * u + 1], own = in.units[u].length * mean_len - first - half[2 * u], n = (double)in.along[u].size();
+            if (own > 0.0) in.along[u][(size_t)std::clamp(((double)on - first) / own * n, 0.0, n - 1.0)] += (float)read;
+        };
+        for (size_t u = 0; u < uid_of.size(); ++u) {
+            in.along[u].assign((size_t)std::max(1.0, (in.units[u].length * mean_len - half[2 * u] - half[2 * u + 1]) / mean_len), 0.0f);
+            for (const int32_t v : unitigs[(size_t)uid_of[u]].onodes) { const uint32_t r = local2global[(size_t)(v >> 1)]; mark(u, at[r].first + (int32_t)store.meta[r].rle_len / 2, 1.0); }
+        }
+        for (const auto& [from, to] : sets) {
+            double own = 0.0;
+            for (uint32_t i = from; i < to; ++i) own += !pool[i].stands_in;
+            for (uint32_t i = from; i < to; ++i) if (!pool[i].stands_in) mark((size_t)pool[i].unit, pool[i].on, 1.0 / own);
         }
         for (size_t k = 0; k < sets.size(); ) {
             ReadClass c;
@@ -1620,7 +1641,7 @@ struct StringGraphEngine {
         };
         auto end = [&](int32_t p) { return model.end_cost(sol, (size_t)p); };
         auto alone = [&](const Partner& w) { // its walk ends: then the sequence it shared lies at another locus as well
-            return w.exit < 0 ? 0.0 : end(w.exit) + std::max(0.0, -std::log(CopyFlowModel::other_loci(model.places_of((size_t)w.edge), sol.locus_of((size_t)w.exit >> 1))));
+            return w.exit < 0 ? 0.0 : end(w.exit) + std::max(0.0, -std::log(CopyFlowModel::other_loci(model.places_of((size_t)w.edge), model.locus_at(sol, (size_t)w.exit >> 1))));
         };
         auto left_over = [&](const Partner& p2, const Partner& q2, double overlap) { // cheapest way to place the two partners
             double c = alone(p2) + alone(q2);
@@ -1883,7 +1904,7 @@ struct StringGraphEngine {
             for(size_t lo=0,hi=1;hi<=length;++hi){
                 if(hi<length && port[full.onodes[hi-1]]!=-2)continue;
                 const int32_t s=lo?n_units():u;
-                UnitigNode part;part.id=s;part.copies=1;part.apart=full.apart;
+                UnitigNode part;part.id=s;part.copies=1;part.apart=full.apart;part.relative=full.relative;
                 part.onodes.assign(full.onodes.begin()+lo,full.onodes.begin()+hi);
                 part.ovls.assign(full.ovls.begin()+lo,full.ovls.begin()+hi-1);
                 part.found=full.found*(double)(hi-lo)/(double)length;
@@ -1941,6 +1962,7 @@ struct StringGraphEngine {
         const CopyFlowSolution sol = model.solve();
         join_bar = -std::log(sol.stop);
         flow_depth = out.est_1n_depth = sol.depth;
+        out.depth_drift = sol.drift;
         flow_alike = sol.alike;
         locus_depth = sol.locus;
         const auto reads = model.reads_found_and_expected(sol);
@@ -1950,6 +1972,7 @@ struct StringGraphEngine {
             U.found = reads[i][0];
             U.expected = reads[i][1];
             if (!sol.apart.empty()) U.apart = sol.apart[i];
+            U.relative = sol.relative[i];
         }
         std::vector<uint8_t> keep(in.edges.size(), 0u);
         for (size_t k = 0; k < keep.size(); ++k) keep[k] = sol.walks.flow[k] > 0 ? 1u : 0u;
@@ -3466,6 +3489,7 @@ struct StringGraphEngine {
             }
         }
         uint64_t h1_bp = 0, h2_bp = 0;
+        std::vector<double> rooted_h1_score(K, 0.0);
 
         for (size_t k = 0; k < K; ++k) {
             const size_t idx = order[k];
@@ -3512,6 +3536,7 @@ struct StringGraphEngine {
             // In rooted components or nodes with gauge-aligned BP belief, t_llr is already fused
             // into bp_belief or pooled comp_sign; add s_trio_raw only when no BP belief is present.
             const double s_trio_tb = (!rooted && std::abs(raw_bp) <= 1e-6) ? s_trio_raw : s_trio;
+            rooted_h1_score[k] = s_trio_tb + (bp_conf ? s_bp : 0.0);
             const double score_h1 = s_trio_tb + s_bp + smooth_saturate(s_partner, 8.0);
             if (std::abs(conf_score_h1) >= kStrongPolarity) {
                 owner[k] = (conf_score_h1 > 0.0) ? Owner::HAP1 : Owner::HAP2;
@@ -3528,6 +3553,438 @@ struct StringGraphEngine {
             decided[k] = 1u;
             if (owner[k] == Owner::HAP1) h1_bp += slen;
             else if (owner[k] == Owner::HAP2) h2_bp += slen;
+        }
+
+        // Diploid Collinear Corpus-Doubleton Z_2-Ising Haplotype Partitioner:
+        // Recovers allelic repulsion across high-mocc segmental duplications & pericentromeric 1n contigs
+        // (excluded by low_mocc above) via strictly corpus-doubleton intra-contig-unique (23, 81) minimizer
+        // collinear chains, and solves exact Z_2 max-cut on unrooted components (eliminating greedy order collisions
+        // while keeping Trio/BP-rooted contigs pinned).
+        if (inferred_ploidy == 2 && K >= 2) {
+            std::vector<std::vector<std::pair<uint64_t, uint32_t>>> dbl_mp(K);
+            #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 4)
+            for (size_t k = 0; k < K; ++k) {
+                std::vector<uint64_t> dummy_m;
+                extract_hpc_minimizers_sorted(seqs[order[k]], 23, 81, dummy_m, &dbl_mp[k]);
+                std::sort(dbl_mp[k].begin(), dbl_mp[k].end(), [](const auto& a, const auto& b) {
+                    return a.first != b.first ? a.first < b.first : a.second < b.second;
+                });
+                size_t wr = 0;
+                for (size_t i = 0; i < dbl_mp[k].size(); ) {
+                    size_t j = i + 1;
+                    while (j < dbl_mp[k].size() && dbl_mp[k][j].first == dbl_mp[k][i].first) ++j;
+                    if (j - i == 1u) dbl_mp[k][wr++] = dbl_mp[k][i];
+                    i = j;
+                }
+                dbl_mp[k].resize(wr);
+            }
+            struct DblPost { uint64_t key; uint32_t k; uint32_t pos; };
+            std::vector<DblPost> dpost;
+            size_t tot_dp = 0;
+            for (const auto& v : dbl_mp) tot_dp += v.size();
+            dpost.reserve(tot_dp);
+            for (size_t k = 0; k < K; ++k) {
+                for (const auto& [key, pos] : dbl_mp[k]) dpost.push_back({key, (uint32_t)k, pos});
+            }
+            std::sort(dpost.begin(), dpost.end(), [](const DblPost& a, const DblPost& b) {
+                return a.key != b.key ? a.key < b.key : a.k < b.k;
+            });
+            struct DblPair { uint64_t pair; uint32_t pa; uint32_t pb; };
+            std::vector<DblPair> dpairs;
+            std::vector<std::vector<uint32_t>> dbl_pos(K);
+            for (size_t i = 0; i < dpost.size(); ) {
+                size_t j = i + 1;
+                while (j < dpost.size() && dpost[j].key == dpost[i].key) ++j;
+                if (j - i == 2u) {
+                    const uint32_t ka = dpost[i].k, kb = dpost[i + 1].k;
+                    if (ka != kb && owner[ka] != Owner::SHARED_2N && owner[kb] != Owner::SHARED_2N) {
+                        dpairs.push_back({((uint64_t)ka << 32) | (uint64_t)kb, dpost[i].pos, dpost[i + 1].pos});
+                        dbl_pos[ka].push_back(dpost[i].pos);
+                        dbl_pos[kb].push_back(dpost[i + 1].pos);
+                    }
+                }
+                i = j;
+            }
+            std::vector<DblPost>().swap(dpost);
+            #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 8)
+            for (size_t k = 0; k < K; ++k) std::sort(dbl_pos[k].begin(), dbl_pos[k].end());
+            std::sort(dpairs.begin(), dpairs.end(), [](const DblPair& a, const DblPair& b) {
+                if (a.pair != b.pair) return a.pair < b.pair;
+                return a.pa != b.pa ? a.pa < b.pa : a.pb < b.pb;
+            });
+
+            std::vector<std::vector<std::pair<uint32_t, double>>> z2_adj(K);
+            auto add_z2_edge = [&](uint32_t a, uint32_t b, double w) {
+                if (a == b || w <= 0.0 || owner[a] == Owner::SHARED_2N || owner[b] == Owner::SHARED_2N) return;
+                z2_adj[a].push_back({b, w});
+                z2_adj[b].push_back({a, w});
+            };
+            // Weight strictly by shared-minimizer evidence (matching allelic_partners units so full-length alleles
+            // always outweigh short dispersed repeats, e.g. test_allele_outweighs_short_repeats!).
+            for (size_t k = 0; k < K; ++k) {
+                if (owner[k] == Owner::SHARED_2N) continue;
+                for (const auto& [pk, pw] : allelic_partners[k]) {
+                    if (k < pk && owner[pk] != Owner::SHARED_2N) {
+                        add_z2_edge((uint32_t)k, (uint32_t)pk, pw);
+                    }
+                }
+            }
+            // Two contigs are alleles where the one goes on with what the other goes on with. Along the longest row of shared doubletons in the
+            // same order on both, each of these speaks for it, and each that lies between them on both and has its other place elsewhere
+            // against it: the most that any stretch of the row has is what is known.
+            std::vector<std::pair<size_t, size_t>> runs_of;
+            for (size_t i = 0; i < dpairs.size(); ) {
+                size_t j = i + 1;
+                while (j < dpairs.size() && dpairs[j].pair == dpairs[i].pair) ++j;
+                runs_of.push_back({i, j});
+                i = j;
+            }
+            std::vector<double> known(runs_of.size(), 0.0);
+            #pragma omp parallel num_threads(n_threads)
+            {
+                std::vector<size_t> tail, before, row;
+                #pragma omp for schedule(dynamic, 16)
+                for (size_t r = 0; r < runs_of.size(); ++r) {
+                    const size_t beg = runs_of[r].first, end = runs_of[r].second;
+                    const auto ka = (size_t)(dpairs[beg].pair >> 32), kb = (size_t)(dpairs[beg].pair & 0xFFFFFFFFULL);
+                    for (const bool turned : {false, true}) {
+                        auto at_b = [&](size_t x) { return turned ? -(int64_t)dpairs[x].pb : (int64_t)dpairs[x].pb; };
+                        tail.clear();
+                        before.assign(end - beg, SIZE_MAX);
+                        for (size_t x = beg; x < end; ++x) {
+                            const auto it = std::lower_bound(tail.begin(), tail.end(), at_b(x), [&](size_t y, int64_t v) { return at_b(y) < v; });
+                            if (it != tail.begin()) before[x - beg] = *(it - 1);
+                            if (it == tail.end()) tail.push_back(x); else *it = x;
+                        }
+                        row.clear();
+                        for (size_t x = tail.back(); x != SIZE_MAX; x = before[x - beg]) row.push_back(x);
+                        std::reverse(row.begin(), row.end());
+                        auto between = [](const std::vector<uint32_t>& all, uint32_t p, uint32_t q) {
+                            const auto [lo, hi] = std::minmax(p, q);
+                            return (double)(std::lower_bound(all.begin(), all.end(), hi) - std::upper_bound(all.begin(), all.end(), lo));
+                        };
+                        double now = 1.0;
+                        for (size_t k = 1; k < row.size(); ++k) {
+                            const DblPair &x = dpairs[row[k - 1]], &y = dpairs[row[k]];
+                            now = std::max(0.0, now - std::min(between(dbl_pos[ka], x.pa, y.pa), between(dbl_pos[kb], x.pb, y.pb))) + 1.0;
+                            known[r] = std::max(known[r], now);
+                        }
+                    }
+                }
+            }
+            for (size_t r = 0; r < runs_of.size(); ++r) { // one alone has no order
+                const uint64_t pair = dpairs[runs_of[r].first].pair;
+                if (known[r] > 1.0) add_z2_edge((uint32_t)(pair >> 32), (uint32_t)(pair & 0xFFFFFFFFULL), known[r]);
+            }
+            std::vector<DblPair>().swap(dpairs);
+            std::vector<std::vector<uint32_t>>().swap(dbl_pos);
+            std::vector<std::vector<std::pair<uint64_t, uint32_t>>>().swap(dbl_mp);
+
+            for (size_t k = 0; k < K; ++k) {
+                auto& nb = z2_adj[k];
+                if (nb.empty()) continue;
+                std::sort(nb.begin(), nb.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                size_t wr = 0;
+                for (size_t i = 0; i < nb.size(); ++i) {
+                    if (wr > 0 && nb[wr - 1].first == nb[i].first) nb[wr - 1].second = std::max(nb[wr - 1].second, nb[i].second);
+                    else nb[wr++] = nb[i];
+                }
+                nb.resize(wr);
+            }
+            // Gauge-invariant pairwise BP couplings inside each unrooted multi-node bp_comp component
+            // (preserving Hi-C / UL multi-bubble cis-trans phasing without creating a fake global HAP1 field!):
+            {
+                std::vector<std::vector<uint32_t>> cid_members((size_t)std::max<int32_t>(0, nu));
+                for (size_t k = 0; k < K; ++k) {
+                    if (owner[k] == Owner::SHARED_2N) continue;
+                    const int32_t uid = cand_uids[order[k]];
+                    const int32_t cid = ((size_t)uid < bp_comp.size()) ? bp_comp[(size_t)uid] : -1;
+                    const bool bp_conf = is_globally_rooted(uid) || (cid >= 0 && comp_parental_rooted[(size_t)cid] != 0u);
+                    if (!bp_conf && cid >= 0 && (size_t)cid < cid_members.size() && std::abs(unitigs[(size_t)uid].bp_belief) > 1e-6) {
+                        cid_members[(size_t)cid].push_back((uint32_t)k);
+                    }
+                }
+                auto add_signed_edge = [&](uint32_t a, uint32_t b, double sw) {
+                    if (a == b || std::abs(sw) <= 1e-9) return;
+                    auto ins = [](std::vector<std::pair<uint32_t, double>>& nb, uint32_t dst, double w) {
+                        auto it = std::lower_bound(nb.begin(), nb.end(), std::pair<uint32_t, double>{dst, -HUGE_VAL},
+                                                   [](const auto& x, const auto& y) { return x.first < y.first; });
+                        if (it != nb.end() && it->first == dst) it->second += w;
+                        else nb.insert(it, {dst, w});
+                    };
+                    ins(z2_adj[a], b, sw);
+                    ins(z2_adj[b], a, sw);
+                };
+                for (const auto& mem : cid_members) {
+                    if (mem.size() < 2u) continue;
+                    uint32_t u_hub = mem[0];
+                    double best_abs = std::abs(unitigs[(size_t)cand_uids[order[u_hub]]].bp_belief);
+                    for (size_t i = 1; i < mem.size(); ++i) {
+                        const double ab = std::abs(unitigs[(size_t)cand_uids[order[mem[i]]]].bp_belief);
+                        if (ab > best_abs) { best_abs = ab; u_hub = mem[i]; }
+                    }
+                    const double b_hub = unitigs[(size_t)cand_uids[order[u_hub]]].bp_belief;
+                    const double s_hub = smooth_saturate(std::abs(b_hub), 6.0);
+                    for (uint32_t u : mem) {
+                        if (u == u_hub) continue;
+                        const double b_u = unitigs[(size_t)cand_uids[order[u]]].bp_belief;
+                        const double mag = std::min(s_hub, smooth_saturate(std::abs(b_u), 6.0));
+                        // Positive w rewards s_u != s_hub (TRANS); negative w rewards s_u == s_hub (CIS)!
+                        add_signed_edge(u_hub, u, (b_hub * b_u < 0.0) ? mag : -mag);
+                    }
+                }
+            }
+
+            std::vector<int8_t> vis_z2(K, 0);
+            struct UnrootedComp { std::vector<uint32_t> nodes; std::vector<uint8_t> side; uint64_t b0 = 0, b1 = 0; };
+            std::vector<UnrootedComp> unrooted_comps;
+            uint64_t pinned_h1_bp = 0, pinned_h2_bp = 0;
+
+            for (size_t k = 0; k < K; ++k) {
+                if (owner[k] == Owner::SHARED_2N || vis_z2[k]) continue;
+                std::vector<uint32_t> comp;
+                std::vector<uint32_t> q{ (uint32_t)k };
+                vis_z2[k] = 1;
+                bool has_pin = false;
+                for (size_t qi = 0; qi < q.size(); ++qi) {
+                    const uint32_t u = q[qi];
+                    comp.push_back(u);
+                    if (owner_confident[u] != 0u || std::abs(rooted_h1_score[u]) > 1e-6) has_pin = true;
+                    for (const auto& [v, w] : z2_adj[u]) {
+                        (void)w;
+                        if (!vis_z2[v]) { vis_z2[v] = 1; q.push_back(v); }
+                    }
+                }
+                std::sort(comp.begin(), comp.end());
+                const size_t m = comp.size();
+                if (m == 1u) {
+                    if (has_pin) {
+                        if (owner[comp[0]] == Owner::HAP1) pinned_h1_bp += (uint64_t)seqs[order[comp[0]]].size();
+                        else pinned_h2_bp += (uint64_t)seqs[order[comp[0]]].size();
+                    } else {
+                        unrooted_comps.push_back({comp, {0u}, (uint64_t)seqs[order[comp[0]]].size(), 0ULL});
+                    }
+                    continue;
+                }
+                auto local_idx = [&](uint32_t u) -> size_t {
+                    return (size_t)(std::lower_bound(comp.begin(), comp.end(), u) - comp.begin());
+                };
+                // Solve Z_2 energy lexicographically: (1) freeze confident Trio pins directly,
+                // (2) maximize unscaled rooted_h1_score sum, (3) maximize sum_{(u,v)} w_uv * [s_u != s_v],
+                // (4) minimize length imbalance |b0 - b1|, where s_u == 0 means HAP1 and s_u == 1 means HAP2.
+                // Separating pins, rooted scores, and edge cuts avoids binary64 ULP loss when pins are present.
+                std::vector<uint8_t> pinned(m, 2u);
+                std::vector<double> rooted(m, 0.0);
+                std::vector<int32_t> free_bit(m, -1);
+                size_t n_free = 0u;
+                for (size_t a = 0; a < m; ++a) {
+                    const uint32_t u = comp[a];
+                    if (has_pin && owner_confident[u] != 0u) {
+                        pinned[a] = (owner[u] == Owner::HAP1) ? 0u : 1u;
+                    } else {
+                        free_bit[a] = (int32_t)n_free++;
+                        if (has_pin && std::abs(rooted_h1_score[u]) > 1e-6) {
+                            rooted[a] = rooted_h1_score[u];
+                        }
+                    }
+                }
+                std::vector<uint8_t> side(m, 0u);
+                if (n_free == 0u) {
+                    side = pinned;
+                } else if (n_free <= 20u) {
+                    const uint32_t lim = has_pin ? (1u << n_free) : (1u << (n_free - 1u));
+                    double best_root = -HUGE_VAL;
+                    double best_cut = -HUGE_VAL;
+                    uint64_t best_diff = UINT64_MAX;
+                    uint32_t best_mask = 0u;
+                    std::vector<uint8_t> cur_s(m, 0u);
+                    for (uint32_t mask = 0u; mask < lim; ++mask) {
+                        double r_sc = 0.0, e_sc = 0.0;
+                        uint64_t b0 = 0, b1 = 0;
+                        for (size_t a = 0; a < m; ++a) {
+                            const uint8_t sa = (pinned[a] < 2u) ? pinned[a] : (uint8_t)((mask >> free_bit[a]) & 1u);
+                            cur_s[a] = sa;
+                            const uint32_t u = comp[a];
+                            if (rooted[a] != 0.0) r_sc += (sa == 0u) ? rooted[a] : -rooted[a];
+                            if (sa == 0u) b0 += (uint64_t)seqs[order[u]].size();
+                            else b1 += (uint64_t)seqs[order[u]].size();
+                        }
+                        for (size_t a = 0; a < m; ++a) {
+                            const uint8_t sa = cur_s[a];
+                            for (const auto& [v, w] : z2_adj[comp[a]]) {
+                                const size_t b = local_idx(v);
+                                if (a < b && sa != cur_s[b]) e_sc += w;
+                            }
+                        }
+                        const uint64_t df = (b0 > b1) ? (b0 - b1) : (b1 - b0);
+                        const bool better =
+                            (r_sc > best_root + 1e-6) ||
+                            (std::abs(r_sc - best_root) <= 1e-6 && (
+                                (e_sc > best_cut + 1e-6) ||
+                                (std::abs(e_sc - best_cut) <= 1e-6 && df < best_diff)));
+                        if (better) {
+                            best_root = r_sc; best_cut = e_sc; best_diff = df; best_mask = mask;
+                        }
+                    }
+                    for (size_t a = 0; a < m; ++a) {
+                        side[a] = (pinned[a] < 2u) ? pinned[a] : (uint8_t)((best_mask >> free_bit[a]) & 1u);
+                    }
+                } else {
+                    // Build Kruskal Maximum Spanning Forest by descending |w| for exact tree initialization on r == 0!
+                    struct LocEdge { uint32_t a, b; double aw; int8_t flip; };
+                    std::vector<LocEdge> ledges;
+                    for (size_t a = 0; a < m; ++a) {
+                        for (const auto& [v, w] : z2_adj[comp[a]]) {
+                            const size_t b = local_idx(v);
+                            if (a < b && std::abs(w) > 1e-9) {
+                                ledges.push_back({(uint32_t)a, (uint32_t)b, std::abs(w), (int8_t)(w > 0.0 ? 1 : 0)});
+                            }
+                        }
+                    }
+                    std::sort(ledges.begin(), ledges.end(), [](const LocEdge& x, const LocEdge& y) {
+                        if (x.aw != y.aw) return x.aw > y.aw;
+                        return x.a != y.a ? x.a < y.a : x.b < y.b;
+                    });
+                    std::vector<uint32_t> ufp(m);
+                    std::iota(ufp.begin(), ufp.end(), 0u);
+                    auto uff = [&](auto& self, uint32_t x) -> uint32_t {
+                        return ufp[x] == x ? x : (ufp[x] = self(self, ufp[x]));
+                    };
+                    std::vector<std::vector<std::pair<uint32_t, uint8_t>>> msf(m);
+                    for (const auto& le : ledges) {
+                        const uint32_t ra = uff(uff, le.a), rb = uff(uff, le.b);
+                        if (ra != rb) {
+                            ufp[std::max(ra, rb)] = std::min(ra, rb);
+                            msf[le.a].push_back({le.b, (uint8_t)le.flip});
+                            msf[le.b].push_back({le.a, (uint8_t)le.flip});
+                        }
+                    }
+
+                    std::vector<size_t> ord_m(m);
+                    std::iota(ord_m.begin(), ord_m.end(), 0u);
+                    std::sort(ord_m.begin(), ord_m.end(), [&](size_t a, size_t b) {
+                        const int pa = (pinned[a] < 2u) ? 1 : 0, pb = (pinned[b] < 2u) ? 1 : 0;
+                        if (pa != pb) return pa > pb;
+                        const double ra = std::abs(rooted[a]), rb = std::abs(rooted[b]);
+                        if (ra != rb) return ra > rb;
+                        return comp[a] < comp[b];
+                    });
+                    double best_root = -HUGE_VAL;
+                    double best_edge = -HUGE_VAL;
+                    for (uint32_t r = 0; r < 8u; ++r) {
+                        std::vector<uint8_t> cur(m, 2u);
+                        if (r == 0u && !has_pin) {
+                            for (size_t st = 0; st < m; ++st) {
+                                if (cur[st] != 2u) continue;
+                                cur[st] = 0u;
+                                std::vector<uint32_t> bfs{ (uint32_t)st };
+                                for (size_t bi = 0; bi < bfs.size(); ++bi) {
+                                    const uint32_t x = bfs[bi];
+                                    for (const auto& [y, fl] : msf[x]) {
+                                        if (cur[y] == 2u) { cur[y] = cur[x] ^ fl; bfs.push_back(y); }
+                                    }
+                                }
+                            }
+                        } else {
+                            uint64_t b0 = 0, b1 = 0;
+                            for (size_t a = 0; a < m; ++a) {
+                                if (pinned[a] < 2u) {
+                                    cur[a] = pinned[a];
+                                    if (cur[a] == 0u) b0 += (uint64_t)seqs[order[comp[a]]].size();
+                                    else b1 += (uint64_t)seqs[order[comp[a]]].size();
+                                }
+                            }
+                            for (size_t idx_o = 0; idx_o < m; ++idx_o) {
+                                const size_t a = ord_m[idx_o];
+                                if (pinned[a] < 2u) continue;
+                                const uint32_t u = comp[a];
+                                if (rooted[a] != 0.0) {
+                                    cur[a] = (rooted[a] > 0.0) ? 0u : 1u;
+                                } else {
+                                    double s0 = 0.0, s1 = 0.0;
+                                    for (const auto& [v, w] : z2_adj[u]) {
+                                        const size_t b = local_idx(v);
+                                        if (cur[b] == 1u) s0 += w;
+                                        else if (cur[b] == 0u) s1 += w;
+                                    }
+                                    if (std::abs(s0 - s1) > 1e-9) cur[a] = (s0 > s1) ? 0u : 1u;
+                                    else if (r == 0u) cur[a] = (b0 <= b1) ? 0u : 1u;
+                                    else cur[a] = (uint8_t)(((u * 2654435761u + r * 40503u) >> 16) & 1u);
+                                }
+                                if (cur[a] == 0u) b0 += (uint64_t)seqs[order[u]].size();
+                                else b1 += (uint64_t)seqs[order[u]].size();
+                            }
+                        }
+                        for (int it = 0; it < 64; ++it) {
+                            bool moved = false;
+                            for (size_t a = 0; a < m; ++a) {
+                                if (pinned[a] < 2u) continue;
+                                const uint32_t u = comp[a];
+                                double same_w = 0.0, opp_w = 0.0;
+                                for (const auto& [v, w] : z2_adj[u]) {
+                                    const size_t b = local_idx(v);
+                                    if (cur[b] == cur[a]) same_w += w; else opp_w += w;
+                                }
+                                const double flip_root = (cur[a] == 0u) ? -2.0 * rooted[a] : 2.0 * rooted[a];
+                                const double flip_edge = same_w - opp_w;
+                                if (flip_root > 1e-6 || (std::abs(flip_root) <= 1e-6 && flip_edge > 1e-6)) {
+                                    cur[a] ^= 1u; moved = true;
+                                }
+                            }
+                            if (!moved) break;
+                        }
+                        double tot_root = 0.0, tot_edge = 0.0;
+                        for (size_t a = 0; a < m; ++a) {
+                            const uint32_t u = comp[a];
+                            if (rooted[a] != 0.0) tot_root += (cur[a] == 0u) ? rooted[a] : -rooted[a];
+                            for (const auto& [v, w] : z2_adj[u]) {
+                                const size_t b = local_idx(v);
+                                if (a < b && cur[a] != cur[b]) tot_edge += w;
+                            }
+                        }
+                        if (tot_root > best_root + 1e-6 || (std::abs(tot_root - best_root) <= 1e-6 && tot_edge > best_edge + 1e-6)) {
+                            best_root = tot_root; best_edge = tot_edge; side = cur;
+                        }
+                    }
+                }
+                if (has_pin) {
+                    for (size_t a = 0; a < m; ++a) {
+                        owner[comp[a]] = (side[a] == 0u) ? Owner::HAP1 : Owner::HAP2;
+                        if (side[a] == 0u) pinned_h1_bp += (uint64_t)seqs[order[comp[a]]].size();
+                        else pinned_h2_bp += (uint64_t)seqs[order[comp[a]]].size();
+                    }
+                } else {
+                    if (!side.empty() && side[0] != 0u) {
+                        for (uint8_t& sv : side) sv ^= 1u;
+                    }
+                    uint64_t b0 = 0, b1 = 0;
+                    for (size_t a = 0; a < m; ++a) {
+                        if (side[a] == 0u) b0 += (uint64_t)seqs[order[comp[a]]].size();
+                        else b1 += (uint64_t)seqs[order[comp[a]]].size();
+                    }
+                    unrooted_comps.push_back({std::move(comp), std::move(side), b0, b1});
+                }
+            }
+
+            std::sort(unrooted_comps.begin(), unrooted_comps.end(), [](const UnrootedComp& a, const UnrootedComp& b) {
+                const uint64_t da = (a.b0 > a.b1) ? (a.b0 - a.b1) : (a.b1 - a.b0);
+                const uint64_t db = (b.b0 > b.b1) ? (b.b0 - b.b1) : (b.b1 - b.b0);
+                if (da != db) return da > db;
+                return a.nodes[0] < b.nodes[0];
+            });
+            h1_bp = pinned_h1_bp;
+            h2_bp = pinned_h2_bp;
+            for (const auto& uc : unrooted_comps) {
+                const uint64_t d_keep = (h1_bp + uc.b0 > h2_bp + uc.b1) ? ((h1_bp + uc.b0) - (h2_bp + uc.b1)) : ((h2_bp + uc.b1) - (h1_bp + uc.b0));
+                const uint64_t d_flip = (h1_bp + uc.b1 > h2_bp + uc.b0) ? ((h1_bp + uc.b1) - (h2_bp + uc.b0)) : ((h2_bp + uc.b0) - (h1_bp + uc.b1));
+                const uint8_t flip = (d_flip < d_keep) ? 1u : 0u;
+                for (size_t a = 0; a < uc.nodes.size(); ++a) {
+                    const uint8_t s = uc.side[a] ^ flip;
+                    owner[uc.nodes[a]] = (s == 0u) ? Owner::HAP1 : Owner::HAP2;
+                }
+                if (flip == 0u) { h1_bp += uc.b0; h2_bp += uc.b1; }
+                else { h1_bp += uc.b1; h2_bp += uc.b0; }
+            }
         }
 
         // Emit records and synchronized ContigLayouts (canonical order already sorted len desc, seq asc).
@@ -3749,7 +4206,7 @@ static inline AssemblyOutput assemble_string_graph(
     }
     const auto sol = eng.resolve_copy_flow(out);
     std::cerr << "[CARINA-V10-FLOW] unitigs=" << sol.walks.copies.size() << " overlaps=" << sol.walks.flow.size()
-              << " depth=" << std::fixed << std::setprecision(2) << sol.depth << " locus_depth=" << sol.locus
+              << " depth=" << std::fixed << std::setprecision(2) << sol.depth << " locus_depth=" << sol.locus << " drift=" << std::scientific << std::setprecision(1) << sol.drift << std::fixed << std::setprecision(2)
               << " artefact_rate=" << std::setprecision(5) << sol.eps << " artefact_share=" << sol.alike << std::setprecision(3) << " minor_rate=" << std::setprecision(5) << sol.minor
               << " walk_ends=" << sol.walks.n_ends << " own_depth=" << std::count_if(sol.apart.begin(), sol.apart.end(), [](const auto& a) { return a.depth > 0.0; }) << " unlisted_rivals=" << eng.n_unlisted_rivals << " unbalanced=" << sol.walks.n_unbalanced << " rounds=" << sol.n_rounds << "\n";
     eng.export_view_and_invoke_hook(external_ev, pre_unzip_hook, out);

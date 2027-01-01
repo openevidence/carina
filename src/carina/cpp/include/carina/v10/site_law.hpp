@@ -227,42 +227,38 @@ public:
     // Nothing that is known of other places can make the reads that show an allele, or some of them, more surprising than this
     // (nats): what fits() compares with is at least as likely for fewer reads.
     double rarity(const AlleleCounts& c) const { return -either(by_errors(c, -HUGE_VAL, 0.0) + on_one_strand(0), any_variant(c.shown, c.reads)); }
+    // The same for the case that most of the reads which lie over the other place as well show the allele, so that it is the others that are
+    // few there: these are k - 1 at most.
+    double rarity_turned(const AlleleCounts& c) const { return rarity({(uint16_t)(c.shown - 1), (uint16_t)(2 * c.shown - 1), 0.0f, c.kind}); }
+    // At least so many nats are lost by any two places, however well they fit: which side of one is which of the other is not known.
+    static constexpr double kLn2 = 0.69314718055994530942, kLn8 = 3.0 * kLn2;
+    // And so many if the second place would split the reads as the first does, or one side of it only, but for `m` reads or more.
+    double strays_cost(int m) const noexcept { return (double)m * (right_ - wrong_) + kLn2; }
+    // The other way for a second place to fit is that it splits the side of the first on which it is not shown, anew. The first place tells
+    // little of that where few reads are on its other side. How many have to be, for a fit of more than `needed` of a place with these reads,
+    // or with those of them that lie over the first place as well? More than kFewest if it is not known.
+    static constexpr int kFewest = 16;
+    int fewest_beside(const AlleleCounts& c, double needed) const {
+        if (c.reads > (int)beside_reads_) return 0;
+        const Beside* const most = &beside_[ShareLaw::at(c.shown, c.reads) * (size_t)(kFewest + 1)];
+        const double errors = needed + kind_[c.kind] + (double)std::min(c.doubt, 0.0f);
+        int q = 0;
+        while (q <= kFewest && !((double)most[q].errors > errors && (double)most[q].variant > needed)) ++q;
+        return q;
+    }
     // How much more likely (nats) are the reads b at one place if those at another place, a, tell copies apart? `rate`: of
     // every read, ln of its error rate against the mean. Not worked out where it cannot be more than `needed`.
     double fits(const AlleleReads& a, const AlleleReads& b, const std::vector<double>& rate, double needed) const {
         const size_t words = (rate.size() + 63u) >> 6;
-        int n = 0, k = 0, in = 0, both = 0; // reads over both places; of these with allele b, with a, and with both
-        if (words == 1u) {
-            const uint64_t over = a.over[0] & b.over[0], with = b.with[0] & over;
-            n = ones(over);
-            k = ones(with);
-            in = ones(a.with[0] & over);
-            both = ones(a.with[0] & with);
-        } else {
-            for (size_t w = 0; w < words; ++w) {
-                const uint64_t over = a.over[w] & b.over[w], with = b.with[w] & over;
-                n += ones(over);
-                k += ones(with);
-                in += ones(a.with[w] & over);
-                both += ones(a.with[w] & with);
-            }
-        }
-        const int out = n - in, rest = k - both;
-        if (k == 0 || k == n || in == 0 || out == 0) return -HUGE_VAL;
-        auto wrong = [&](int m, int all) { return (double)m * wrong_ + (double)(all - m) * right_; };
-        constexpr double kLn2 = 0.69314718055994530942;
-        constexpr double kLn8 = 2.07944154167983592825;
-        const double same = std::max(wrong(in - both + rest, n), wrong(both + out - rest, n)) - kLn2;
-        // or b splits one side of a further: allele b, or the other one, is found on that side only
-        const double inside = std::max(wrong(rest, out), wrong(out - rest, out)) + share(both, in), outside = std::max(wrong(both, in), wrong(in - both, in)) + share(rest, out);
-        const double related = std::max(same, std::max(inside, outside) - kLn8);
-        const bool turned = 2 * k > n; // here most reads show what fewer do elsewhere
-        if (!turned && !(related + b.rare > needed)) return -HUGE_VAL;
+        const Split s = split<false>(a, b, words);
+        double related = 0.0;
+        if (!could_fit(s, b.rare, needed, related)) return -HUGE_VAL;
+        const auto [n, k, in, both] = s;
+        const bool turned = s.turned();
         const AlleleCounts c{(uint16_t)(turned ? n - k : k), (uint16_t)n, turned ? 0.0f : b.doubt, b.kind};
         const double av = any_variant(c.shown, c.reads);
-        // Exact mathematical upper bound (`either(X, av) >= av` and `by_errors >= log1p(-some_) + kind_ + error(c) - ln(2)`):
-        if (!(related - av > needed)) return -HUGE_VAL;
         const double oos = on_one_strand(turned ? in - both : both);
+        // Exact mathematical upper bound (`by_errors >= log1p(-some_) + kind_ + error(c) - ln(2)`):
         const double err_floor = log1p_neg_some_ + kind_[c.kind] + error(c) - kLn2 + oos;
         if (!(related - err_floor > needed)) return -HUGE_VAL;
         double bad = -b.mean * (double)c.shown;
@@ -275,6 +271,37 @@ public:
                     bad += rate[w * 64 + (size_t)std::countr_zero(left)];
         }
         return related - either(by_errors(c, bad, b.mean) + oos, av);
+    }
+    // Reads over two places; of these with allele b of the second, with a of the first, and with both.
+    struct Split {
+        int n = 0, k = 0, in = 0, both = 0;
+        bool turned() const noexcept { return 2 * k > n; } // here most reads show what fewer do elsewhere
+    };
+    template <bool kCounts> [[gnu::always_inline]] static Split split(const AlleleReads& a, const AlleleReads& b, size_t words) noexcept {
+        Split s;
+        for (size_t w = 0; w < words; ++w) {
+            const uint64_t over = a.over[w] & b.over[w], with = b.with[w] & over;
+            s.n += ones<kCounts>(over);
+            s.k += ones<kCounts>(with);
+            s.in += ones<kCounts>(a.with[w] & over);
+            s.both += ones<kCounts>(a.with[w] & with);
+        }
+        return s;
+    }
+    // The first half of fits(), which few pairs of places get beyond: false where it cannot be more than `needed`, and else how likely the
+    // reads are if both places tell the same copies apart.
+    [[gnu::always_inline]] bool could_fit(const Split& s, double rare, double needed, double& related) const noexcept {
+        const auto [n, k, in, both] = s;
+        const int out = n - in, rest = k - both;
+        if (k == 0 || k == n || in == 0 || out == 0) return false;
+        auto wrong = [&](int m, int all) { return (double)m * wrong_ + (double)(all - m) * right_; };
+        const double same = std::max(wrong(in - both + rest, n), wrong(both + out - rest, n)) - kLn2;
+        // or b splits one side of a further: allele b, or the other one, is found on that side only
+        const double inside = std::max(wrong(rest, out), wrong(out - rest, out)) + share(both, in), outside = std::max(wrong(both, in), wrong(in - both, in)) + share(rest, out);
+        related = std::max(same, std::max(inside, outside) - kLn8);
+        const bool turned = s.turned();
+        if (!turned && !(related + rare > needed)) return false;
+        return related - any_variant(turned ? n - k : k, n) > needed; // `either(X, any variant)` is at least the latter
     }
     // Of two alleles of a place that the reads of one copy show: does a read keep its own? If errors explain the other one
     // better, or if its own is a variant.
@@ -377,7 +404,9 @@ private:
         for (double& x : of) x = without_others(x);
         return of;
     }
-    static int ones(uint64_t x) noexcept {
+    // `kCounts`: the caller is compiled for processors that can count ones.
+    template <bool kCounts> [[gnu::always_inline]] static int ones(uint64_t x) noexcept {
+        if constexpr (kCounts) return __builtin_popcountll(x);
 #if defined(__x86_64__) && !defined(__POPCNT__)
         x -= x >> 1 & 0x5555555555555555ULL; // processors from before 2008 have no instruction for it, and a call takes longer than this
         x = (x & 0x3333333333333333ULL) + (x >> 2 & 0x3333333333333333ULL);
@@ -417,6 +446,39 @@ private:
         for (auto* table : {&error_, &linked_, &lone_, &any_variant_}) for (double& x : *table) x = ln(x);
         share_.clear();
         for (int n = 0; n <= reads_; ++n) for (int k = 0; k <= n; ++k) share_.push_back(any(k, n));
+        tabulate_beside();
+    }
+    // For k of n reads or fewer, and up to so many reads that show the first place: how much likelier it is at most that a second one splits
+    // the others anew, than that errors of the commonest kind do, and than that a variant does which nothing is known of.
+    static constexpr int kMostBeside = 128;
+    struct Beside {
+        float errors = -HUGE_VALF, variant = -HUGE_VALF;
+        void at_least(const Beside& o) { errors = std::max(errors, o.errors); variant = std::max(variant, o.variant); }
+    };
+    int beside_reads_ = 0;
+    std::vector<Beside> beside_;
+    void tabulate_beside() {
+        constexpr size_t kEach = (size_t)kFewest + 1;
+        beside_reads_ = std::min(reads_, kMostBeside);
+        beside_.assign(ShareLaw::at(0, beside_reads_ + 1) * kEach, Beside());
+        for (int n = 2; n <= beside_reads_; ++n) for (int k = 0; k <= n; ++k) {
+            Beside* const most = &beside_[ShareLaw::at(k, n) * kEach];
+            if (k > 0 && k < n) {
+                const int few = 2 * k > n ? n - k : k;
+                const double errors = log1p_neg_some_ + error({(uint16_t)few, (uint16_t)n, 0.0f, 0}) - kLn2 + on_one_strand(0), variant = any_variant(few, n);
+                for (int in = 1; in <= kFewest && in < n; ++in) for (int both = std::max(0, k - (n - in)); both <= std::min(in, k); ++both) {
+                    const double related = share(k - both, n - in) + (double)in * right_ - (double)std::min(both, in - both) * (right_ - wrong_) - kLn8;
+                    auto up = [](double x) { return std::nextafter((float)x, HUGE_VALF); };
+                    most[in].at_least({up(related - errors), up(related - variant)});
+                }
+            }
+            // fewer of either
+            if (n > 2) for (size_t q = 0; q < kEach; ++q) {
+                if (k > 0) most[q].at_least(beside_[ShareLaw::at(k - 1, n - 1) * kEach + q]);
+                if (k < n) most[q].at_least(beside_[ShareLaw::at(k, n - 1) * kEach + q]);
+            }
+            for (size_t q = 1; q < kEach; ++q) most[q].at_least(most[q - 1]);
+        }
     }
     // ln chance of a given set of k of n reads if any share is as likely as any other
     static double any(int k, int n) { return std::lgamma((double)k + 1.0) + std::lgamma((double)(n - k) + 1.0) - std::lgamma((double)n + 2.0); }
