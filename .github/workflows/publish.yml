@@ -25,12 +25,24 @@ jobs:
           path: dist/*.tar.gz
 
   build-wheels:
-    name: Build native wheels (${{ matrix.os }})
+    name: Build native wheels (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+            label: linux-x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            label: linux-aarch64
+          - os: macos-15
+            arch: arm64
+            label: macos-arm64
+          - os: macos-15-intel
+            arch: x86_64
+            label: macos-x86_64
     steps:
       - uses: actions/checkout@v4
       - name: Install OpenMP on macOS
@@ -42,14 +54,40 @@ jobs:
           CIBW_BUILD: "cp312-*"
           CIBW_SKIP: "*-win32 *-win_amd64 *musllinux* *i686*"
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
-          CIBW_ARCHS_LINUX: x86_64
-          CIBW_ARCHS_MACOS: arm64
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          CIBW_ARCHS_LINUX: ${{ matrix.arch }}
+          CIBW_ARCHS_MACOS: ${{ matrix.arch }}
+          # Homebrew libomp bottles on macos-15 / macos-15-intel carry LC_BUILD_VERSION minos=15.0
           CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET=15.0"
           CIBW_TEST_REQUIRES: pytest
-          CIBW_TEST_COMMAND: "python -c \"import struct, subprocess, sys, carina; p = carina.find_or_build_core(); assert p.is_file(), p; assert (not sys.platform.startswith('linux')) or struct.unpack('<H', p.read_bytes()[16:18])[0] == 3, 'non-PIE'; r = subprocess.run([str(p), '--help'], stdout=subprocess.PIPE, stderr=subprocess.PIPE); assert r.returncode >= 0, r.returncode; print('OK', r.returncode)\""
+          CIBW_TEST_COMMAND: |-
+            python -c "import pathlib, random, struct, subprocess, sys, tempfile, carina;
+            p = carina.find_or_build_core();
+            assert p.is_file(), p;
+            assert not (pathlib.Path(carina.__file__).parent / 'cpp').exists(), 'cpp sources leaked into wheel';
+            assert (not sys.platform.startswith('linux')) or struct.unpack('<H', p.read_bytes()[16:18])[0] == 3, 'non-PIE';
+            h = subprocess.run([str(p), '--help'], capture_output=True, text=True);
+            assert h.returncode == 0 and 'Usage:' in h.stdout, (h.returncode, h.stdout, h.stderr);
+            v = subprocess.run(['carina', '--version'], capture_output=True, text=True);
+            assert v.returncode == 0 and carina.__version__ in v.stdout, (v.returncode, v.stdout, v.stderr);
+            rng = random.Random(161);
+            g = ''.join(rng.choices('ACGT', k=16000));
+            with tempfile.TemporaryDirectory() as td:
+                fq = pathlib.Path(td) / 'r.fq';
+                fa = pathlib.Path(td) / 'out.fa';
+                with fq.open('w') as fh:
+                    for i in range(120):
+                        at = rng.randrange(len(g));
+                        s = (g + g)[at:at + 3000];
+                        fh.write(f'@r{i}\n{s}\n+\n' + 'I' * len(s) + '\n');
+                r = subprocess.run(['carina', 'assemble', '--reads', str(fq), '--out', str(fa), '-t', '2', '--quiet'], capture_output=True, text=True);
+                assert r.returncode == 0, (r.returncode, r.stderr);
+                txt = fa.read_text();
+                assert txt.startswith('>') and sum(len(l) for l in txt.splitlines() if not l.startswith('>')) >= 14000, txt[:200];
+            print('Wheel smoke test OK:', carina.__version__)" && pytest -v {project}/tests/test_redteam_hardening.py
       - uses: actions/upload-artifact@v4
         with:
-          name: carina-wheels-${{ matrix.os }}
+          name: carina-wheels-${{ matrix.label }}
           path: wheelhouse/*.whl
 
   publish:

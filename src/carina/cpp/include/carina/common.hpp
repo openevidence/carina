@@ -54,6 +54,35 @@ static inline char code2base(uint8_t b) {
     return T[b & 3];
 }
 
+static inline bool has_gz_suffix(const std::string& path) noexcept {
+    if (path.size() < 3) return false;
+    const size_t n = path.size();
+    return path[n - 3] == '.' &&
+           (path[n - 2] == 'g' || path[n - 2] == 'G') &&
+           (path[n - 1] == 'z' || path[n - 1] == 'Z');
+}
+
+static inline bool is_iupac_base(char c) noexcept {
+    switch (c) {
+        case 'A': case 'C': case 'G': case 'T': case 'U':
+        case 'R': case 'Y': case 'S': case 'W': case 'K':
+        case 'M': case 'B': case 'D': case 'H': case 'V': case 'N':
+        case 'a': case 'c': case 'g': case 't': case 'u':
+        case 'r': case 'y': case 's': case 'w': case 'k':
+        case 'm': case 'b': case 'd': case 'h': case 'v': case 'n':
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool is_valid_iupac_seq(const std::string& s) noexcept {
+    for (char c : s) {
+        if (!is_iupac_base(c)) return false;
+    }
+    return true;
+}
+
 static inline std::string revcomp(const std::string& s) {
     std::string rc(s.size(), 'A');
     size_t n = s.size();

@@ -190,7 +190,7 @@ inline Shares allelic_shares(const std::vector<int64_t>& length, const StrandCou
         all[beg] = end;
     };
     Shares shares;
-    struct Best { int64_t value = std::numeric_limits<int64_t>::min(); size_t from = 0; };
+    struct Best { int64_t value = std::numeric_limits<int64_t>::min() / 4; size_t from = 0; };
     for (const Group& g : groups) {
         const auto [u, v] = g.pair;
         const auto on_v = [&, v = v](int64_t at) { return g.opposite ? length[v] - word - at : at; };

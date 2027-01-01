@@ -23,6 +23,7 @@ public:
         return whole_;
     }
     bool is_bam() const { return bam_; }
+    const std::string& name() const { return name_; } // of the last read, up to the first blank
     // The next read as it was sequenced, and its qualities if the file has any. False at the end, and where the file is damaged.
     bool next(std::string& bases, std::string& qualities) {
         bases.clear();
@@ -31,8 +32,12 @@ public:
         while (whole_ && header_.empty()) if (!in_.line(header_)) return false;
         if (!whole_) return false;
         const char format = header_[0];
+        const size_t sp = header_.find_first_of(" 	", 1);
+        name_.assign(header_, 1, sp == std::string::npos ? std::string::npos : sp - 1);
         if (format == '@') {
-            whole_ = in_.line(bases) && in_.line(header_) && in_.line(qualities) && !header_.empty() && header_[0] == '+' && qualities.size() == bases.size();
+            whole_ = in_.line(bases) && in_.line(header_) && in_.line(qualities)
+                  && !header_.empty() && header_[0] == '+' && qualities.size() == bases.size()
+                  && carina::is_valid_iupac_seq(bases);
             header_.clear();
             return whole_;
         }
@@ -41,6 +46,7 @@ public:
         while (whole_ && in_.line(line_)) {
             if (line_.empty()) continue;
             if (line_[0] == '>') { header_.swap(line_); break; }
+            if (!carina::is_valid_iupac_seq(line_)) { whole_ = false; break; }
             bases += line_;
         }
         return whole_;
@@ -72,6 +78,7 @@ private:
             whole_ = qualities_at + n_bases <= size;
             if (!whole_) return false;
             if ((flag & 0x900u) != 0u || n_bases == 0) continue;
+            name_.assign((const char*)record_.data() + 32, record_[8] > 0u ? (size_t)record_[8] - 1u : 0u); // it ends with a zero
             bases.resize(n_bases);
             for (size_t i = 0; i < n_bases; ++i) bases[i] = "=ACMGRSVTWYHKDBN"[record_[at + i / 2] >> (i % 2 == 0 ? 4 : 0) & 15];
             qualities.assign(n_bases, 'I');
@@ -88,6 +95,7 @@ private:
     FileStream in_;
     bool whole_ = false, bam_ = false;
     std::string header_; // of the next read, if it has been read
+    std::string name_;
     std::string line_;
     std::vector<uint8_t> record_;
 };

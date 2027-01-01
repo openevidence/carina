@@ -78,6 +78,73 @@ inline bool close_writer(FILE* fp, bool ok) noexcept {
     return ok;
 }
 
+struct GfaSink {
+    FILE* fp = nullptr;
+    gzFile gz = nullptr;
+    std::vector<char> wbuf;
+
+    bool open(const std::string& path, bool compressed) {
+        if (compressed) {
+            gz = ::gzopen(path.c_str(), "wb");
+            if (!gz) return false;
+            ::gzbuffer(gz, (unsigned)IO_BUF_BYTES);
+            return true;
+        }
+        fp = std::fopen(path.c_str(), "wb");
+        if (!fp) return false;
+        wbuf.resize(IO_BUF_BYTES);
+        std::setvbuf(fp, wbuf.data(), _IOFBF, wbuf.size());
+        return true;
+    }
+
+    bool write_bytes(const char* data, size_t n) noexcept {
+        if (n == 0) return true;
+        if (gz) {
+            while (n > 0) {
+                const unsigned chunk = (unsigned)std::min<size_t>(n, 1u << 28);
+                const int w = ::gzwrite(gz, data, chunk);
+                if (w <= 0) return false;
+                data += w;
+                n -= (size_t)w;
+            }
+            return true;
+        }
+        return std::fwrite(data, 1, n, fp) == n;
+    }
+
+    bool write_str(const std::string& s) noexcept { return write_bytes(s.data(), s.size()); }
+    bool write_cstr(const char* s) noexcept { return write_bytes(s, std::strlen(s)); }
+    bool write_char(char c) noexcept { return write_bytes(&c, 1); }
+
+    bool write_u64(uint64_t v) noexcept {
+        char buf[32];
+        int n = std::snprintf(buf, sizeof(buf), "%llu", (unsigned long long)v);
+        return n > 0 && write_bytes(buf, (size_t)n);
+    }
+
+    bool write_f32_exact(float v) noexcept {
+        if (!std::isfinite(v)) return false;
+        char buf[32];
+        int n = std::snprintf(buf, sizeof(buf), "%.9g", (double)v);
+        return n > 0 && write_bytes(buf, (size_t)n);
+    }
+
+    bool close(bool ok) noexcept {
+        if (gz) {
+            gzFile g = gz;
+            gz = nullptr;
+            const int rc = ::gzclose(g);
+            return ok && rc == Z_OK;
+        }
+        if (fp) {
+            FILE* f = fp;
+            fp = nullptr;
+            return close_writer(f, ok);
+        }
+        return false;
+    }
+};
+
 inline bool parse_u64_strict(const char* p, size_t len, uint64_t& out) noexcept {
     if (len == 0) return false;
     uint64_t v = 0;
@@ -244,6 +311,10 @@ inline void canonicalize_unitig_links(std::vector<UnitigLink>& links) {
     links.erase(std::unique(links.begin(), links.end(), unitig_link_equal), links.end());
 }
 
+inline bool has_gz_suffix(const std::string& path) noexcept {
+    return carina::has_gz_suffix(path);
+}
+
 inline bool write_gfa1(
     const std::string& path,
     const std::vector<GfaSeg>& gfa_segs,
@@ -251,12 +322,10 @@ inline bool write_gfa1(
     bool noseq = false,
     const std::vector<GfaAlign>* gfa_aligns = nullptr
 ) {
-    FILE* fp = std::fopen(path.c_str(), "wb");
-    if (!fp) return false;
-    std::vector<char> wbuf(gfa_detail::IO_BUF_BYTES);
-    std::setvbuf(fp, wbuf.data(), _IOFBF, wbuf.size());
+    gfa_detail::GfaSink out;
+    if (!out.open(path, has_gz_suffix(path))) return false;
 
-    bool ok = gfa_detail::write_cstr(fp, "H\tVN:Z:1.0\n");
+    bool ok = out.write_cstr("H\tVN:Z:1.0\n");
     for (const auto& s : gfa_segs) {
         if (!ok) break;
         gfa_detail::FieldView sv{s.seq.data(), s.seq.size()};
@@ -268,25 +337,25 @@ inline bool write_gfa1(
         }
         const uint64_t rd_i = (uint64_t)std::llround(std::max(0.0, (double)s.depth));
         const uint64_t kc_i = (uint64_t)std::llround(std::max(0.0, (double)s.depth * (double)s.seq.size()));
-        ok = gfa_detail::write_cstr(fp, "S\t")
-          && gfa_detail::write_str(fp, s.name)
-          && gfa_detail::write_char(fp, '\t')
-          && (noseq ? gfa_detail::write_char(fp, '*') : gfa_detail::write_str(fp, s.seq))
-          && gfa_detail::write_cstr(fp, "\tLN:i:")
-          && gfa_detail::write_u64(fp, (uint64_t)s.seq.size())
-          && gfa_detail::write_cstr(fp, "\trd:i:")
-          && gfa_detail::write_u64(fp, rd_i)
-          && gfa_detail::write_cstr(fp, "\tKC:i:")
-          && gfa_detail::write_u64(fp, kc_i)
-          && gfa_detail::write_cstr(fp, "\tdp:f:")
-          && gfa_detail::write_f32_exact(fp, s.depth)
-          && gfa_detail::write_cstr(fp, "\tcc:i:")
-          && gfa_detail::write_u64(fp, (uint64_t)s.copy_class);
+        ok = out.write_cstr("S\t")
+          && out.write_str(s.name)
+          && out.write_char('\t')
+          && (noseq ? out.write_char('*') : out.write_str(s.seq))
+          && out.write_cstr("\tLN:i:")
+          && out.write_u64((uint64_t)s.seq.size())
+          && out.write_cstr("\trd:i:")
+          && out.write_u64(rd_i)
+          && out.write_cstr("\tKC:i:")
+          && out.write_u64(kc_i)
+          && out.write_cstr("\tdp:f:")
+          && out.write_f32_exact(s.depth)
+          && out.write_cstr("\tcc:i:")
+          && out.write_u64((uint64_t)s.copy_class);
         if (ok && s.hap >= 0) {
-            ok = gfa_detail::write_cstr(fp, "\thp:i:")
-              && gfa_detail::write_u64(fp, (uint64_t)s.hap);
+            ok = out.write_cstr("\thp:i:")
+              && out.write_u64((uint64_t)s.hap);
         }
-        if (ok) ok = gfa_detail::write_char(fp, '\n');
+        if (ok) ok = out.write_char('\n');
     }
     for (const auto& l : gfa_links) {
         if (!ok) break;
@@ -298,40 +367,41 @@ inline bool write_gfa1(
             ok = false;
             break;
         }
-        ok = gfa_detail::write_cstr(fp, "L\t")
-          && gfa_detail::write_str(fp, l.from)
-          && gfa_detail::write_char(fp, '\t')
-          && gfa_detail::write_char(fp, l.f_ori)
-          && gfa_detail::write_char(fp, '\t')
-          && gfa_detail::write_str(fp, l.to)
-          && gfa_detail::write_char(fp, '\t')
-          && gfa_detail::write_char(fp, l.t_ori)
-          && gfa_detail::write_char(fp, '\t')
-          && gfa_detail::write_u64(fp, (uint64_t)l.ovl_bp)
-          && gfa_detail::write_cstr(fp, "M\n");
+        ok = out.write_cstr("L\t")
+          && out.write_str(l.from)
+          && out.write_char('\t')
+          && out.write_char(l.f_ori)
+          && out.write_char('\t')
+          && out.write_str(l.to)
+          && out.write_char('\t')
+          && out.write_char(l.t_ori)
+          && out.write_char('\t')
+          && out.write_u64((uint64_t)l.ovl_bp)
+          && out.write_cstr("M\n");
     }
     if (gfa_aligns) {
         for (const auto& a : *gfa_aligns) {
             if (!ok) break;
-            if (!gfa_detail::is_valid_gfa_token(a.seg) || (a.orient != '+' && a.orient != '-')) {
+            if (!gfa_detail::is_valid_gfa_token(a.seg) || (a.orient != '+' && a.orient != '-') ||
+                !a.read || !gfa_detail::is_valid_gfa_token(*a.read)) {
                 ok = false; break;
             }
-            ok = gfa_detail::write_cstr(fp, "A\t")
-              && gfa_detail::write_str(fp, a.seg)
-              && gfa_detail::write_char(fp, '\t')
-              && gfa_detail::write_u64(fp, a.pos)
-              && gfa_detail::write_char(fp, '\t')
-              && gfa_detail::write_char(fp, a.orient)
-              && gfa_detail::write_cstr(fp, "\tread_")
-              && gfa_detail::write_u64(fp, (uint64_t)a.read_id)
-              && gfa_detail::write_char(fp, '\t')
-              && gfa_detail::write_u64(fp, (uint64_t)a.r_beg)
-              && gfa_detail::write_char(fp, '\t')
-              && gfa_detail::write_u64(fp, (uint64_t)a.r_end)
-              && gfa_detail::write_char(fp, '\n');
+            ok = out.write_cstr("A\t")
+              && out.write_str(a.seg)
+              && out.write_char('\t')
+              && out.write_u64(a.pos)
+              && out.write_char('\t')
+              && out.write_char(a.orient)
+              && out.write_char('\t')
+              && out.write_str(*a.read)
+              && out.write_char('\t')
+              && out.write_u64((uint64_t)a.r_beg)
+              && out.write_char('\t')
+              && out.write_u64((uint64_t)a.r_end)
+              && out.write_char('\n');
         }
     }
-    return gfa_detail::close_writer(fp, ok);
+    return out.close(ok);
 }
 
 // Serialize segment sequences, depths, copy classes, circularity, and canonical links to GFA v1.0.
@@ -538,14 +608,6 @@ inline bool read_unitig_view_gfa1(const std::string& path, UnitigGraphView& view
     return true;
 }
 
-inline bool has_gz_suffix(const std::string& path) noexcept {
-    if (path.size() < 3) return false;
-    const size_t n = path.size();
-    return path[n - 3] == '.' &&
-           (path[n - 2] == 'g' || path[n - 2] == 'G') &&
-           (path[n - 1] == 'z' || path[n - 1] == 'Z');
-}
-
 inline bool write_fasta_records(const std::string& path, const std::vector<ContigRecord>& contigs) {
     if (has_gz_suffix(path)) {
         gzFile gz = ::gzopen(path.c_str(), "wb");
@@ -578,10 +640,14 @@ inline bool write_fasta_records(const std::string& path, const std::vector<Conti
         const int crc = ::gzclose(gz);
         return ok && crc == Z_OK;
     }
-    FILE* fp = std::fopen(path.c_str(), "wb");
+    const bool to_stdout = (path == "-");
+    FILE* fp = to_stdout ? stdout : std::fopen(path.c_str(), "wb");
     if (!fp) return false;
-    std::vector<char> wbuf(gfa_detail::IO_BUF_BYTES);
-    std::setvbuf(fp, wbuf.data(), _IOFBF, wbuf.size());
+    std::vector<char> wbuf;
+    if (!to_stdout) {
+        wbuf.resize(gfa_detail::IO_BUF_BYTES);
+        std::setvbuf(fp, wbuf.data(), _IOFBF, wbuf.size());
+    }
 
     bool ok = true;
     char hdr_buf[128];
@@ -600,6 +666,11 @@ inline bool write_fasta_records(const std::string& path, const std::vector<Conti
             size_t chunk = std::min(gfa_detail::FASTA_LINE_WIDTH, c.seq.size() - p);
             ok = gfa_detail::write_bytes(fp, c.seq.data() + p, chunk) && gfa_detail::write_char(fp, '\n');
         }
+    }
+    if (to_stdout) {
+        if (std::ferror(fp) != 0) ok = false;
+        if (std::fflush(fp) != 0) ok = false;
+        return ok;
     }
     return gfa_detail::close_writer(fp, ok);
 }

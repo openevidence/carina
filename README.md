@@ -6,7 +6,9 @@ Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's 
 
 CARINA (`carina-asm`) is a single C++20 and OpenMP assembler with a lightweight Python command-line interface. You give it your reads, and it infers seed spacing, error rates, coverage copy numbers, pore-strand consensus, ploidy, and haplotype phasing straight from the data. There are no technology flags, no manual thresholds, and no dataset-specific branches.
 
-![CARINA v1.6.0 benchmark summary across paired bacterial, eukaryotic, and human datasets, automatic haploid-to-hexaploid phasing, ultra-shallow short-read duplicate reduction, and invariance controls.](figures/fig_v160_benchmarks.png)
+![CARINA v1.6.1 benchmark summary across paired bacterial, eukaryotic, and human datasets, automatic haploid-to-hexaploid phasing, ultra-shallow short-read duplicate reduction, and invariance controls.](figures/fig_v160_benchmarks.png)
+
+*Figure: paired 1.6-series benchmark plate (`v1.6.1` produces bit-identical assembly contigs across all 10 headline datasets below and passes 155 package tests; Panel A bacterial/yeast QVs reflect earlier development subsamples, whereas the table below reports live `v1.6.1` Open-20 default `--out` QVs and freshly measured 30-vCPU peak RAM.)*
 
 ## Install
 
@@ -14,7 +16,7 @@ CARINA (`carina-asm`) is a single C++20 and OpenMP assembler with a lightweight 
 pip install carina-asm
 ```
 
-Prebuilt wheels install on Linux (`x86_64`) and macOS 15+ (`arm64`); on other POSIX systems (Linux `aarch64`, earlier macOS), the source archive compiles with a C++20 compiler and `zlib` (POSIX APIs only; Windows is not supported).
+Prebuilt wheels install on Linux (`x86_64`, `aarch64`) and macOS 15+ (`arm64`, `x86_64`); on earlier macOS or other POSIX systems, the source archive compiles with a C++20 compiler and `zlib` (POSIX APIs only; Windows is not supported).
 
 ## Quick Start
 
@@ -36,7 +38,7 @@ carina assemble -1 long.fastq.gz,R1.fastq.gz,R2.fastq.gz -o hybrid.fa.gz
 carina pbx-qc primary.fa.gz atlas.pbx --transcripts transcripts.fa
 ```
 
-CARINA defaults to all available CPU cores, streams stage progress live to `stderr`, writes post-polish GFA 1.0 contig graphs with `LN:i:`, `rd:i:`, `KC:i:`, `dp:f:`, `cc:i:`, and `hp:i:` tags, and exports inferred phased haplotypes (`hap1..hapP.fa`) when `--haplotypes-dir` is supplied.
+CARINA defaults to all available CPU cores, streams stage progress live to `stderr`, writes post-polish GFA 1.0 contig graphs (plain or `.gfa.gz`) with `LN:i:`, `rd:i:`, `KC:i:`, `dp:f:`, `cc:i:`, and `hp:i:` tags plus DNA-space `A` read-tiling lines, streams FASTA to stdout on `-o -` or `-o /dev/stdout`, and exports inferred phased haplotypes (`hap1..hapP.fa[.gz]`) when `--haplotypes-dir` is supplied.
 
 ## Why Use CARINA
 
@@ -48,22 +50,22 @@ CARINA defaults to all available CPU cores, streams stage progress live to `stde
 
 ## Headline Benchmarks
 
-The figure above summarizes 19 paired bacterial, eukaryotic, and human benchmarks alongside `1n`–`6n` polyploid phasing, shallow short-read duplicate reduction, and invariance controls. Representative assemblies on live `v1.6.0` (eukaryote and human rows use `--primary`; bacterial and yeast rows use default `--out`):
+The figure above summarizes 19 paired bacterial, eukaryotic, and human benchmarks alongside `1n`–`6n` polyploid phasing, shallow short-read duplicate reduction, and invariance controls. Representative assemblies on live `v1.6.1` (eukaryote and human rows use `--primary`; bacterial and yeast rows use default `--out`):
 
 | Dataset | Sequencing | Output | N50 | Base Quality (QV) | Peak RAM |
 |---|---|---|---:|---:|---:|
 | Human HG002 (chr20, Trio) | PacBio HiFi + parents | `--primary` | 36.53 Mb | 67.22 | 4.28 GiB |
-| Human HG002 (chr20, Hi-C) | PacBio HiFi + Hi-C | `--primary` | 64.86 Mb | — | 2.24 GiB |
-| Human HG002 (chr20, ONT) | Oxford Nanopore | `--primary` | 27.83 Mb | 25.26 | 6.97 GiB |
+| Human HG002 (chr20, Hi-C) | PacBio HiFi + Hi-C | `--primary` | 64.86 Mb | — | 2.23 GiB |
+| Human HG002 (chr20, ONT) | Oxford Nanopore | `--primary` | 27.83 Mb | 25.26 | 7.01 GiB |
 | *D. melanogaster* F1 | PacBio HiFi | `--primary` | 21.68 Mb | 55.33 | 7.52 GiB |
-| *A. thaliana* | PacBio HiFi | `--primary` | 22.17 Mb | 58.31 | 4.73 GiB |
-| *C. elegans* | PacBio HiFi | `--primary` | 11.29 Mb | 60.78 | 3.82 GiB |
+| *A. thaliana* | PacBio HiFi | `--primary` | 22.17 Mb | 58.31 | 4.71 GiB |
+| *C. elegans* | PacBio HiFi | `--primary` | 11.29 Mb | 60.78 | 3.83 GiB |
 | *S. pombe* (30×, `SRR34654306`) | PacBio HiFi | `--out` | 4.73 Mb | 64.99 | 1.14 GiB |
-| *L. monocytogenes* (`SRR26899103`) | Oxford Nanopore | `--out` | 2.94 Mb | 57.94 | 2.83 GiB |
-| *V. cholerae* (`SRR26899144`) | Oxford Nanopore | `--out` | 3.03 Mb | 36.16 | 5.29 GiB |
+| *L. monocytogenes* (`SRR26899103`) | Oxford Nanopore | `--out` | 2.94 Mb | 57.94 | 2.81 GiB |
+| *V. cholerae* (`SRR26899144`) | Oxford Nanopore | `--out` | 3.03 Mb | 36.16 | 5.31 GiB |
 | *P. aeruginosa* | Illumina paired-end | `--out` | 321.3 kb | 44.91 | 1.81 GiB |
 
-†Full 3.1-Gb human HG002 Trio metrics were measured on a pre-final `v1.4.0` build (43.2 GiB peak RAM, 3.74 h on 32 CPUs; `hifiasm` 119.0 GiB on separate hardware); full 3.1-Gb Trio has not yet been re-timed on `v1.6.0`.
+†Full 3.1-Gb human HG002 Trio metrics were measured on a pre-final `v1.4.0` build (43.2 GiB peak RAM, 3.74 h on 32 CPUs; `hifiasm` 119.0 GiB on separate hardware); full 3.1-Gb Trio has not yet been re-timed on `v1.6.1`.
 
 ## How It Works
 
@@ -72,8 +74,8 @@ CARINA packs input reads into a disk-backed two-bit store (memory-mapped below 4
 ## Limitations and Trade-Offs
 
 - **3.1-Gb human HG002 Trio WGS (pre-final `v1.4.0` vs `hifiasm` on separate hardware):** CARINA cut peak RAM 2.75× (43.2 vs 119.0 GiB, 3.74 h) and had lower switch error (0.075% / 0.047% vs 0.285% / 0.182%), while `hifiasm` led both haplotypes in T2T-HG002v1.1 aligned NGA50 (59.9 / 68.1 vs 59.3 / 60.7 Mb) and Hamming error (0.217% / 0.137% vs 0.272% / 0.156%). Read-based `yak qv -f 0` was 67.1 / 70.6 while T2T-HG002v1.1 raw 31-mer QV was 61.6 / 61.8; structural evaluation showed 1 `MAPQ >= 30` flag and 15 all-MAPQ flags.
-- **Default `--out` vs `--primary` and bacterial/yeast edge cases:** On heterozygous eukaryotes, pass `--primary` for deduplicated primary contigs (default `--out` emits all haplotype contigs with lower N50). On `SRR34654306` *S. pombe*, default `--out` reaches 4.73 Mb N50 at 30×–100× but drops to 3.28 Mb at 15× and 20×. On `SRR26899103` *L. monocytogenes* ONT, live `v1.6.0` default `--out` emits 3 contigs at QV 57.94 (regressed from earlier 74.84).
-- **GFA 1.0 scope, routing boundaries, and shallow mixtures:** GFA `L` lines currently emit circular self-links only (no inter-contig overlap links), and `.gfa` writes plain text (do not pass `.gfa.gz` on `v1.6.0`). Two internal boundaries remain: reads under 605 bp route to the short-read multi-k engine, and per-read depth-capped thinning activates above 224×. In 2×–5× short-read mixtures, extra main-strain copies drop 81%–97% while faint-strain reads fragment into more short contigs and remain mostly unrecovered (8× and above are unchanged).
+- **Default `--out` vs `--primary` and bacterial/yeast edge cases:** On heterozygous eukaryotes, pass `--primary` for deduplicated primary contigs (default `--out` emits all haplotype contigs with lower N50). On `SRR34654306` *S. pombe*, default `--out` reaches 4.73 Mb N50 at 30×–100× but drops to 3.28 Mb at 15× and 20×. On `SRR26899103` *L. monocytogenes* ONT, live `v1.6.1` default `--out` emits 3 contigs at QV 57.94 (regressed from earlier 74.84).
+- **GFA 1.0 scope, routing boundaries, and shallow mixtures:** GFA 1.0 outputs support native `.gfa.gz` compression, DNA-space `A` read-tiling lines carrying original input read names, and per-contig depth tags on both long-read and short-read assemblies; `L` lines currently emit circular self-links only (no inter-contig overlap links). Two internal boundaries remain: reads under 605 bp route to the short-read multi-k engine, and per-read depth-capped thinning activates above 224×. In 2×–5× short-read mixtures, extra main-strain copies drop 81%–97% while faint-strain reads fragment into more short contigs and remain mostly unrecovered (8× and above are unchanged).
 
 ## Reproduce
 

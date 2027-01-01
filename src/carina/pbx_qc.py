@@ -29,7 +29,7 @@ _BASE_ENC[ord("T")] = _BASE_ENC[ord("t")] = 3
 
 def _open_text_maybe_gz(path: str | os.PathLike[str]):
     p = os.fspath(path)
-    if p.endswith(".gz"):
+    if p.lower().endswith(".gz"):
         return gzip.open(p, "rt", encoding="utf-8", errors="replace")
     return open(p, "r", encoding="utf-8", errors="replace")
 
@@ -230,6 +230,15 @@ def evaluate_assembly_against_pbx(
     assembled contigs. When `annotation_gtf` is supplied, cross-checks annotated contig
     gene intervals against expressed `.pbx` genes.
     """
+    if isinstance(min_kmer_frac, bool):
+        raise ValueError(f"min_kmer_frac must be a finite float in [0.0, 1.0], got {min_kmer_frac!r}")
+    try:
+        min_kf = float(min_kmer_frac)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"min_kmer_frac must be a finite float in [0.0, 1.0], got {min_kmer_frac!r}") from exc
+    if not np.isfinite(min_kf) or min_kf < 0.0 or min_kf > 1.0:
+        raise ValueError(f"min_kmer_frac must be finite and within [0.0, 1.0], got {min_kmer_frac!r}")
+    min_kmer_frac = min_kf
     asm_stats, contigs = _assembly_stats(assembly_fasta)
     pbx = load_pbx(pbx_source, load_counts=False, prefer_panbiota_atlas=prefer_panbiota_atlas)
     det = pbx["gene_detected"]

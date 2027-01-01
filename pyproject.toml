@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "carina-asm"
-version = "1.6.0"
+version = "1.6.1"
 description = "Zero-tuning, haplotype-resolved de novo genome assembler unifying short, HiFi, and ONT reads"
 readme = "README.md"
 license = "MIT"
@@ -22,6 +22,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: C++",
 ]
 dependencies = [
@@ -42,12 +44,10 @@ Issues = "https://github.com/openevidence/carina/issues"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
+include-package-data = false
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-carina = ["cpp/include/carina/*.hpp", "cpp/include/carina/v10/*.hpp", "cpp/src/*.cpp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

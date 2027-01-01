@@ -230,7 +230,7 @@ def test_p0_w1_and_w2_post_polish_gfa_standard_tags_noseq_haplotype_and_tiling(t
             gfa_seqs[name] = seq
         elif parts[0] == "A":
             assert len(parts) == 7
-            assert parts[3] in ("+", "-") and parts[4].startswith("read_")
+            assert parts[3] in ("+", "-") and parts[4] in {n for n, _, _ in reads}
             a_lines += 1
     assert s_lines == len(fa_all)
     assert gfa_seqs == fa_all  # P0-W1: ZERO base/homopolymer diffs vs polished FASTA!
@@ -795,4 +795,7 @@ def test_process_substitution_on_the_command_line(tmp_path: Path) -> None:
 
 
 def test_thread_count_is_at_least_one() -> None:
-    assert [CarinaAssembler(threads=n).threads for n in (0, -3, 1, 5)] == [1, 1, 1, 5]
+    for bad in (0, -3, False):
+        with pytest.raises(ValueError):
+            CarinaAssembler(threads=bad)
+    assert [CarinaAssembler(threads=n).threads for n in (1, 5)] == [1, 5]

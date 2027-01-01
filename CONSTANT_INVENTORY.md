@@ -1,6 +1,6 @@
 # CARINA Fixed C++ Constant Inventory
 
-Mechanically generated from `src/carina/cpp/` at locked engine SHA `v1.6.0` (`317` `constexpr` constants; `0` line mismatches). None depends on a dataset. Rows marked `CLIFF/HEURISTIC` are thresholds or scales that are not derived; those that say so have not been swept.
+Mechanically generated from `src/carina/cpp/` at `v1.6.1` (`323` `constexpr` constants; `0` line mismatches). None depends on a dataset. Rows marked `CLIFF/HEURISTIC` are thresholds or scales that are not derived; those that say so have not been swept.
 
 | Location | Symbol | Value | Class | Role |
 |---|---|---|---|---|
@@ -10,18 +10,18 @@ Mechanically generated from `src/carina/cpp/` at locked engine SHA `v1.6.0` (`31
 | `src/carina/cpp/include/carina/carina_ext_store.hpp:143` | `kStreamStoreBytes` | `(size_t{4} << 30)` | HARMLESS_FLAT | 4 GiB .2bit (~16 Gb reads): zero overhead below; drops RssFile ~0 on 3.1 |
 | `src/carina/cpp/include/carina/carina_ext_store.hpp:367` | `LUT` | `{'A', 'C', 'G', 'T'}` | INFRA/STRUCTURAL | 2-bit code to base |
 | `src/carina/cpp/include/carina/carina_ext_store.hpp:387` | `CLUT` | `{'T', 'G', 'C', 'A'}` | INFRA/STRUCTURAL | 2-bit code to complement |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:655` | `kLongRead` | `605, kShortRead = 50` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:667` | `kBatchBases` | `64 << 20` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:748` | `FAST_BITS` | `16` | INFRA/STRUCTURAL | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:749` | `FAST_BKTS` | `1ULL << FAST_BITS` | INFRA/STRUCTURAL | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:750` | `FAST_MASK` | `FAST_BKTS - 1ULL` | INFRA/STRUCTURAL | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:825` | `kMaxYakLoadThreads` | `64` | INFRA/STRUCTURAL | bounds concurrent per-bucket sort buffers (~42 MB/thread) on wide nodes |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:937` | `HIST_MAX` | `4096` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:1029` | `HIST_MAX` | `4096` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:1195` | `kShards` | `256` | INFRA/STRUCTURAL | by the last bits of the hash |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:1231` | `kMost` | `4096` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:1406` | `kRing` | `32` | INFRA/STRUCTURAL | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/carina_ext_store.hpp:1473` | `kRing` | `32` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:670` | `kLongRead` | `605, kShortRead = 50` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:710` | `kBatchBases` | `64 << 20` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:761` | `FAST_BITS` | `16` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:762` | `FAST_BKTS` | `1ULL << FAST_BITS` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:763` | `FAST_MASK` | `FAST_BKTS - 1ULL` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:838` | `kMaxYakLoadThreads` | `64` | INFRA/STRUCTURAL | bounds concurrent per-bucket sort buffers (~42 MB/thread) on wide nodes |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:950` | `HIST_MAX` | `4096` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:1082` | `HIST_MAX` | `4096` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:1248` | `kShards` | `256` | INFRA/STRUCTURAL | by the last bits of the hash |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:1284` | `kMost` | `4096` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:1459` | `kRing` | `32` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/carina_ext_store.hpp:1526` | `kRing` | `32` | INFRA/STRUCTURAL | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/carina_short_multik.hpp:69` | `BASE_N` | `4` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/carina_short_multik.hpp:82` | `LUT` | `{'A', 'C', 'G', 'T', 'N'}` | INFRA/STRUCTURAL | 2-bit code to base |
 | `src/carina/cpp/include/carina/carina_short_multik.hpp:331` | `N_SHARDS` | `256` | INFRA/STRUCTURAL | Structural/algorithmic constant |
@@ -47,11 +47,14 @@ Mechanically generated from `src/carina/cpp/` at locked engine SHA `v1.6.0` (`31
 | `src/carina/cpp/include/carina/carina_short_multik.hpp:4882` | `km` | `(1ULL << 62) - 1ULL` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/carina_short_multik.hpp:4925` | `kd` | `31u` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/carina_short_multik.hpp:4926` | `km` | `(1ULL << 62) - 1ULL` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/common.hpp:125` | `width` | `std::numeric_limits<uint64_t>::digits` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/common.hpp:126` | `header` | `sizeof(uint64_t) + sizeof(uint32_t)` | INFRA/STRUCTURAL | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/common.hpp:424` | `MAX_RAW_EXP` | `64` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/common.hpp:516` | `block` | `16` | HARMLESS_FLAT | one 16-byte base vector |
+| `src/carina/cpp/include/carina/carina_short_multik.hpp:5032` | `k` | `31` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/carina_short_multik.hpp:5033` | `all` | `(1ULL << (2 * k)) - 1ULL, kTable = 1ULL << 26` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/common.hpp:154` | `width` | `std::numeric_limits<uint64_t>::digits` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/common.hpp:155` | `header` | `sizeof(uint64_t) + sizeof(uint32_t)` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/common.hpp:453` | `MAX_RAW_EXP` | `64` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/common.hpp:545` | `block` | `16` | HARMLESS_FLAT | one 16-byte base vector |
 | `src/carina/cpp/include/carina/packed_runs.hpp:18` | `kRunLimit` | `65000u` | INFRA/STRUCTURAL | longest stored homopolymer run; longer ones are split |
+| `src/carina/cpp/include/carina/packed_runs.hpp:54` | `run_bytes` | `make_run_bytes<Reverse>()` | INFRA/STRUCTURAL | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/packed_runs.hpp:163` | `slack` | `64` | HARMLESS_FLAT | full-block stores |
 | `src/carina/cpp/include/carina/parent_markers.hpp:19` | `bits` | `std::numeric_limits<Word>::digits` | INFRA/STRUCTURAL | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/alignment.hpp:134` | `MIS` | `-8` | HARMLESS_FLAT | Structural/algorithmic constant |
@@ -60,7 +63,7 @@ Mechanically generated from `src/carina/cpp/` at locked engine SHA `v1.6.0` (`31
 | `src/carina/cpp/include/carina/v10/alignment.hpp:241` | `step` | `2 - PolGotohScratch::GE` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/alignment.hpp:242` | `open` | `PolGotohScratch::GE - PolGotohScratch::GO` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/alignment.hpp:276` | `NEG` | `-100000000` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/v10/alignment.hpp:384` | `kTwoGapThresh` | `2 * ((PolGotohScratch::GE - PolGotohScratch::GO)` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/v10/alignment.hpp:384` | `kTwoGapThresh` | `2 * ((PolGotohScratch::GE - PolGotohScratch::GO) + (2 - PolGotohScratch::GE))` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/checkpoint.hpp:20` | `kMagicEC` | `0x31504B43414E5243ULL` | INFRA/STRUCTURAL | "CRNACKP1" |
 | `src/carina/cpp/include/carina/v10/checkpoint.hpp:21` | `kMagicOVL` | `0x314C564F414E5243ULL` | INFRA/STRUCTURAL | "CRNAOVL1" |
 | `src/carina/cpp/include/carina/v10/checkpoint.hpp:22` | `kVersion` | `2u` | INFRA/STRUCTURAL | Structural/algorithmic constant |
@@ -84,14 +87,14 @@ Mechanically generated from `src/carina/cpp/` at locked engine SHA `v1.6.0` (`31
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:36` | `kWindow` | `32768` | INFRA/STRUCTURAL | how far back a reference reaches |
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:84` | `kAtOnce` | `(size_t)1 << 20` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:186` | `kLong` | `0xFF` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/v10/gz_reader.hpp:198` | `kOrder` | `16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, ` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/v10/gz_reader.hpp:262` | `kLength` | `3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23,` | INFRA/STRUCTURAL | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/v10/gz_reader.hpp:263` | `kLengthBits` | `0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, ` | INFRA/STRUCTURAL | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/v10/gz_reader.hpp:264` | `kDistance` | `1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97,` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/v10/gz_reader.hpp:265` | `kDistanceBits` | `0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, ` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/v10/gz_reader.hpp:198` | `kOrder` | `{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/v10/gz_reader.hpp:262` | `kLength` | `{3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258}` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/v10/gz_reader.hpp:263` | `kLengthBits` | `{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0}` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/v10/gz_reader.hpp:264` | `kDistance` | `{1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577}` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/v10/gz_reader.hpp:265` | `kDistanceBits` | `{0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13}` | INFRA/STRUCTURAL | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/gz_reader.hpp:280` | `kAtOnce` | `1 << 16` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/v10/gz_reader.hpp:394` | `kNone` | `std::numeric_limits<uint64_t>::max()` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/v10/gz_reader.hpp:395` | `kThreads` | `32` | HARMLESS_FLAT | more than so many unpack faster than one can read what they give |
+| `src/carina/cpp/include/carina/v10/gz_reader.hpp:399` | `kNone` | `std::numeric_limits<uint64_t>::max()` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/v10/gz_reader.hpp:400` | `kThreads` | `32` | HARMLESS_FLAT | more than so many unpack faster than one can read what they give |
 | `src/carina/cpp/include/carina/v10/hap_ec.hpp:31` | `kTipMargin` | `40` | HARMLESS_FLAT | runs at either end of an alignment that do not count (as many as the ext |
 | `src/carina/cpp/include/carina/v10/hap_ec.hpp:32` | `kMinReads` | `6` | INFRA/STRUCTURAL | over a place at which copies are told apart |
 | `src/carina/cpp/include/carina/v10/hap_ec.hpp:45` | `kWeightScale` | `1ULL << 24` | HARMLESS_FLAT | fixed-point 1/occ scale |
@@ -167,12 +170,12 @@ Mechanically generated from `src/carina/cpp/` at locked engine SHA `v1.6.0` (`31
 | `src/carina/cpp/include/carina/v10/ovl_graph.hpp:320` | `kDiffLlr` | `1.609` | DERIVED | -log(0.20) mismatch/indel penalty |
 | `src/carina/cpp/include/carina/v10/ovl_graph.hpp:356` | `kRejected` | `1, kAlong = 2` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/ovl_graph.hpp:380` | `kOvlShards` | `64` | INFRA/STRUCTURAL | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:420` | `kFlushVote` | `4096, kFlushCont = 2048, kFlushDov = 2048, kFlus` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/v10/ovl_graph.hpp:420` | `kFlushVote` | `4096, kFlushCont = 2048, kFlushDov = 2048, kFlushList = 8192` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/ovl_graph.hpp:1202` | `kDiagMaxContRescuePasses` | `64` | HARMLESS_FLAT | diagnostic guard only; breaks on n_new == 0 |
 | `src/carina/cpp/include/carina/v10/ovl_graph.hpp:1273` | `kSpanTriFuzz` | `16` | DERIVED | RLE end-clip slack (<< 171 bp alpha-sat monomer ~128 RLE) |
 | `src/carina/cpp/include/carina/v10/phase_solver.hpp:116` | `kOneMinusEps` | `1.0 - 1e-6` | DERIVED | numerical guard preventing log(0) |
 | `src/carina/cpp/include/carina/v10/phase_solver.hpp:254` | `kFieldScale` | `16.0` | HARMLESS_FLAT | smooth saturation in nats (e^16 ~ 8.9e6 odds) |
-| `src/carina/cpp/include/carina/v10/phase_solver.hpp:255` | `kCouplingScale` | `16.0` | DERIVED | matches kFieldScale (~19-hop BP reach at |b| >= 8*ln(2)) |
+| `src/carina/cpp/include/carina/v10/phase_solver.hpp:255` | `kCouplingScale` | `16.0` | DERIVED | matches kFieldScale (~19-hop BP reach at \|b\| >= 8*ln(2)) |
 | `src/carina/cpp/include/carina/v10/phase_solver.hpp:355` | `kPottsMaxIters` | `192` | INFRA/STRUCTURAL | bound on message rounds; limits how far along a chain a belief reaches (3n and above) |
 | `src/carina/cpp/include/carina/v10/phase_solver.hpp:356` | `kPottsSettled` | `1e-6` | INFRA/STRUCTURAL | numerical convergence of messages, in nats |
 | `src/carina/cpp/include/carina/v10/phase_solver.hpp:357` | `kPottsCouplingNats` | `12.0` | CLIFF/HEURISTIC | smooth saturation of one coupling, in nats (3n and above); not swept |
@@ -218,12 +221,15 @@ Mechanically generated from `src/carina/cpp/` at locked engine SHA `v1.6.0` (`31
 | `src/carina/cpp/include/carina/v10/read_consensus.hpp:473` | `kCircBloomWords` | `1u << 15` | INFRA/STRUCTURAL | 256 KiB L2-resident filter (0 FN) |
 | `src/carina/cpp/include/carina/v10/read_consensus.hpp:474` | `kCircBloomMask` | `(uint64_t)(kCircBloomWords - 1u)` | INFRA/STRUCTURAL | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/read_errors.hpp:26` | `kBeside` | `3` | INFRA/STRUCTURAL | bases on either side that matter |
-| `src/carina/cpp/include/carina/v10/read_errors.hpp:27` | `kBases` | `1u << (2 * (2 * kBeside + 1)), kGaps = 1u << (2 ` | INFRA/STRUCTURAL | contexts of a base, and of a gap |
+| `src/carina/cpp/include/carina/v10/read_errors.hpp:27` | `kBases` | `1u << (2 * (2 * kBeside + 1)), kGaps = 1u << (2 * 2 * kBeside)` | INFRA/STRUCTURAL | contexts of a base, and of a gap |
 | `src/carina/cpp/include/carina/v10/read_errors.hpp:28` | `kLost` | `4` | HARMLESS_FLAT | after the four bases it is read as |
 | `src/carina/cpp/include/carina/v10/read_errors.hpp:34` | `kUnit` | `1048576.0` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/read_errors.hpp:251` | `kWide` | `32` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/read_placements.hpp:26` | `kOtherBase` | `5.0f` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/read_placements.hpp:65` | `kFurther` | `0.25f` | HARMLESS_FLAT | nats for every other one |
+| `src/carina/cpp/include/carina/v10/read_sources.hpp:41` | `kBatchBases` | `64 << 20` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/v10/read_sources.hpp:110` | `kWord` | `21` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/v10/read_sources.hpp:185` | `all` | `(1ULL << (2 * kWord)) - 1ULL` | INFRA/STRUCTURAL | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/read_support.hpp:30` | `kWordsPerBlock` | `8` | INFRA/STRUCTURAL | 8 * 8 bytes = 64-byte cache line (256 2-bit slots) |
 | `src/carina/cpp/include/carina/v10/read_support.hpp:31` | `kSlotsPerBlock` | `256u` | INFRA/STRUCTURAL | 2-bit counters per cache line |
 | `src/carina/cpp/include/carina/v10/read_support.hpp:43` | `kMinBlocks` | `16384` | INFRA/STRUCTURAL | 1 MiB minimum filter size |
@@ -244,7 +250,7 @@ Mechanically generated from `src/carina/cpp/` at locked engine SHA `v1.6.0` (`31
 | `src/carina/cpp/include/carina/v10/shown_versions.hpp:128` | `kDec` | `{'A', 'C', 'G', 'T'}` | INFRA/STRUCTURAL | 2-bit code to base |
 | `src/carina/cpp/include/carina/v10/shown_versions.hpp:224` | `kKinds` | `2` | HARMLESS_FLAT | long reads and short ones |
 | `src/carina/cpp/include/carina/v10/shown_versions.hpp:296` | `kDetBlocks` | `64u` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/include/carina/v10/shown_versions.hpp:297` | `kRcWinCap` | `Difference::kLongest + 2u * (size_t)ReadErrors::` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/include/carina/v10/shown_versions.hpp:297` | `kRcWinCap` | `Difference::kLongest + 2u * (size_t)ReadErrors::kBeside + 16u` | INFRA/STRUCTURAL | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/shown_versions.hpp:298` | `kRcSvCap` | `Difference::kLongest + 16u` | INFRA/STRUCTURAL | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/shown_versions.hpp:539` | `kLlrScale` | `1048576.0` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/shown_versions.hpp:667` | `kLlrScaleF` | `1048576.0` | HARMLESS_FLAT | Structural/algorithmic constant |
@@ -287,7 +293,7 @@ Mechanically generated from `src/carina/cpp/` at locked engine SHA `v1.6.0` (`31
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:58` | `UL_BKT_SHIFT` | `48` | INFRA/STRUCTURAL | Next 10 bits select bucket within shard |
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:59` | `UL_CHAIN_LOOKBACK` | `64` | HARMLESS_FLAT | Predecessor window in collinear DP chaining |
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:60` | `UL_MAX_GAP_HPC` | `12000` | HARMLESS_FLAT | Maximum HPC gap between chained minimizers |
-| `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:61` | `UL_MIN_DRIFT_HPC` | `256` | HARMLESS_FLAT | Minimum allowed |dq - dt| indel slack |
+| `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:61` | `UL_MIN_DRIFT_HPC` | `256` | HARMLESS_FLAT | Minimum allowed \|dq - dt\| indel slack |
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:62` | `UL_DRIFT_DENOM` | `4` | HARMLESS_FLAT | Fractional indel slack max(dq, dt) / 4 |
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:63` | `UL_GAP_PENALTY` | `1.0 / 16.0` | HARMLESS_FLAT | Linear drift penalty per HPC bp (exact power of two) |
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:64` | `UL_MIN_CHAIN_HITS` | `4` | HARMLESS_FLAT | Minimum collinear minimizers per anchored span |
@@ -319,5 +325,5 @@ Mechanically generated from `src/carina/cpp/` at locked engine SHA `v1.6.0` (`31
 | `src/carina/cpp/include/carina/v10/ul_hic_hooks.hpp:1199` | `INVALID_PAIR` | `std::numeric_limits<uint64_t>::max()` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/unphased_joins.hpp:18` | `kAnchor` | `2000` | HARMLESS_FLAT | Structural/algorithmic constant |
 | `src/carina/cpp/include/carina/v10/unphased_joins.hpp:64` | `K` | `40` | HARMLESS_FLAT | Structural/algorithmic constant |
-| `src/carina/cpp/src/main.cpp:135` | `kWord` | `31` | INFRA/STRUCTURAL | Structural/algorithmic constant |
-| `src/carina/cpp/src/main.cpp:384` | `GEOM_SPAN_BP` | `carina_ext::kLongRead` | HARMLESS_FLAT | Structural/algorithmic constant |
+| `src/carina/cpp/src/main.cpp:136` | `kWord` | `31` | INFRA/STRUCTURAL | Structural/algorithmic constant |
+| `src/carina/cpp/src/main.cpp:438` | `GEOM_SPAN_BP` | `carina_ext::kLongRead` | HARMLESS_FLAT | Structural/algorithmic constant |

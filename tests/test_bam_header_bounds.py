@@ -52,7 +52,8 @@ def _build_visit_bam_probe(tmp_path: Path) -> Path:
     cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
     if not cxx:
         pytest.skip("C++20 compiler not available for direct visit_bam probe")
-    inc_dir = Path(carina.__file__).resolve().parent / "cpp" / "include"
+    repo_inc = Path(__file__).resolve().parent.parent / "src" / "carina" / "cpp" / "include"
+    inc_dir = repo_inc if repo_inc.is_dir() else Path(carina.__file__).resolve().parent / "cpp" / "include"
     src, exe = tmp_path / "probe_visit_bam.cpp", tmp_path / "probe_visit_bam"
     src.write_text(
         r"""#include "carina/common.hpp"

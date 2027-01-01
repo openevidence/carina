@@ -2,6 +2,14 @@
 
 All notable changes to CARINA. Numbers come from the verified paired benchmarks of each release.
 
+## [1.6.1] - 2026-12-31
+
+### Fixed
+- **GFA 1.0 DNA-space `A` read-tiling coordinates, input read names, & per-contig short-read depth (`read_sources.hpp`, `gfa_io.hpp`, `carina_short_multik.hpp`, `main.cpp`):** Maps post-polish `A` read-tiling coordinates back onto exact polished DNA bases (linear, flipped, and circular contigs), preserves original FASTQ/FASTA/BAM read IDs with zero extra RAM when GFA is not requested, and computes per-contig `dp:f:`/`rd:i:`/`KC:i:` coverage on short-read GFAs (zero assembly FASTA drift vs `v1.6.0`).
+- **Native `.gfa.gz` compression, `-o -` / `-o /dev/stdout` streaming, & uppercase `.FA.GZ` (`gfa_io.hpp`, `carina_short_multik.hpp`, `main.cpp`, `assembler.py`, `cli.py`):** Compresses `.gfa.gz` outputs with RFC-1952 `zlib` across long-read, short-read, haplotype, and empty-input modes; streams assembled FASTA cleanly to `stdout` on `-o -` and `-o /dev/stdout` (sending CLI JSON to `stderr` in stdout-FASTA mode without creating a literal `./-` file); handles case-insensitive `.FA.GZ` in `--haplotypes-dir`.
+- **Upfront fail-closed validation & Python API hardening (`assembler.py`, `cli.py`, `gpu_bethe.py`, `pbx_qc.py`, `main.cpp`):** Rejects output file flags pointing to existing directories, missing/corrupt `--hap1-yak`/`--hap2-yak` (`YAK\2` magic), 0-byte `.gz` read files, non-IUPAC characters in FASTQ/FASTA sequences, and `-t`/`threads <= 0` upfront with `rc=2` / `ValueError`; fixes `carina_core --help` (`rc=0`); validates finite symmetric `J` in `gpu_bethe.py` and finite `[0, 1]` `min_kmer_frac` in `pbx_qc.py`; fixes `--primary` CLI help text and includes `inferred_ploidy`, `haplotypes_dir`, `haplotype_paths`, and `checkpoint_dir` in CLI JSON stdout.
+- **Multi-architecture stripped wheels & real wheel CI smoke test (`.github/workflows/publish.yml`, `setup.py`, `pyproject.toml`, `MANIFEST.in`):** Adds Linux `aarch64` and macOS `x86_64` wheels alongside Linux `x86_64` and macOS `arm64`, strips `carina_core` in wheels, excludes C++ source trees from binary wheels while keeping full `src/carina/cpp/` in sdist, adds macOS `libomp` rpath + OpenMP-missing build warning, bumps Python classifiers through `3.14`, and runs real `carina --version`, `-t 2` assembly, and `pytest` inside `CIBW_TEST_COMMAND`.
+
 ## [1.6.0] - 2026-12-30
 
 ### Added

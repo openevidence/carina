@@ -10,6 +10,7 @@ import platform
 import re
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -120,15 +121,33 @@ def find_or_build_core(force_rebuild: bool = False) -> Path:
         if _supports_openmp(cxx):
             cmd.append("-fopenmp")
         else:
+            warnings.warn(
+                "OpenMP support not detected in compiler; building carina_core single-threaded.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             cmd.append("-Wno-unknown-pragmas")
     else:
         omp_added = False
         for omp_prefix in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
             if os.path.isdir(omp_prefix):
-                cmd += ["-Xpreprocessor", "-fopenmp", f"-I{omp_prefix}/include", f"-L{omp_prefix}/lib", "-lomp"]
+                cmd += [
+                    "-Xpreprocessor",
+                    "-fopenmp",
+                    f"-I{omp_prefix}/include",
+                    f"-L{omp_prefix}/lib",
+                    f"-Wl,-rpath,{omp_prefix}/lib",
+                    "-lomp",
+                ]
                 omp_added = True
                 break
         if not omp_added:
+            warnings.warn(
+                "Homebrew libomp not found; building carina_core single-threaded. "
+                "Install OpenMP with `brew install libomp` for multi-threaded assembly.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             cmd.append("-Wno-unknown-pragmas")
     prefix = Path(sys.prefix)
     if (prefix / "include" / "zlib.h").is_file():
@@ -180,11 +199,48 @@ def _fasta_stats(fasta_path: Path) -> tuple[int, int, int]:
     return len(lens), tot, n50
 
 
+def _check_output_file_path(path: Path | None, label: str) -> None:
+    if path is None:
+        return
+    if path.exists() and path.is_dir():
+        raise ValueError(f"Output path for {label} is an existing directory: {path}")
+
+
+def _check_output_dir_path(path: Path | None, label: str) -> None:
+    if path is None:
+        return
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"Directory path for {label} exists and is not a directory: {path}")
+
+
+def _validate_yak_file(path: str | os.PathLike[str], label: str) -> Path:
+    yp = Path(path)
+    if not (yp.exists() and not yp.is_dir()):
+        raise FileNotFoundError(f"{label} file not found: {yp}")
+    st = yp.stat()
+    if stat.S_ISREG(st.st_mode):
+        if st.st_size < 16:
+            raise ValueError(f"Invalid or truncated {label} file (expected YAK\\2 binary): {yp}")
+        with yp.open("rb") as fh:
+            magic = fh.read(4)
+        if magic != b"YAK\x02":
+            raise ValueError(f"Invalid {label} file (expected YAK\\2 magic): {yp}")
+    return yp
+
+
 class CarinaAssembler:
     """Zero-tuning, haplotype-resolved de novo genome assembler."""
 
     def __init__(self, threads: int | None = None) -> None:
-        self.threads = max(1, int(threads)) if threads is not None else _default_threads()
+        if threads is not None:
+            if isinstance(threads, bool):
+                raise ValueError(f"threads must be a positive integer (>= 1), got {threads!r}")
+            t_val = int(threads)
+            if t_val <= 0:
+                raise ValueError(f"threads must be a positive integer (>= 1), got {threads!r}")
+            self.threads = t_val
+        else:
+            self.threads = _default_threads()
         self.core_bin = find_or_build_core()
 
     def assemble(
@@ -234,6 +290,9 @@ class CarinaAssembler:
             raise FileNotFoundError(f"Paternal read file not found: {pat_p}")
         if (hap1_yak is None) != (hap2_yak is None):
             raise ValueError("Both hap1_yak and hap2_yak must be provided together for Trio .yak mode")
+        if hap1_yak is not None and hap2_yak is not None:
+            _validate_yak_file(hap1_yak, "hap1_yak")
+            _validate_yak_file(hap2_yak, "hap2_yak")
         ul_parts = _normalize_input_paths(ul, "ONT-UL")
         if (hic1 is None) != (hic2 is None):
             raise ValueError("Both hic1 and hic2 must be provided together for Hi-C phasing")
@@ -244,42 +303,48 @@ class CarinaAssembler:
                 f"hic1 and hic2 must list the same number of paired files ({len(hic1_parts)} vs {len(hic2_parts)})"
             )
 
-        out_fa = Path(out_fasta)
-        out_fa.parent.mkdir(parents=True, exist_ok=True)
+        out_fa_str = os.fspath(out_fasta)
+        stdout_mode = out_fa_str in ("-", "/dev/stdout")
+        out_fa = Path(out_fa_str)
+        if not stdout_mode:
+            _check_output_file_path(out_fa, "--out")
         pri_p = Path(out_primary) if out_primary is not None else None
-        if pri_p is not None:
-            pri_p.parent.mkdir(parents=True, exist_ok=True)
         h1_p = Path(out_hap1) if out_hap1 is not None else None
-        if h1_p is not None:
-            h1_p.parent.mkdir(parents=True, exist_ok=True)
         h2_p = Path(out_hap2) if out_hap2 is not None else None
-        if h2_p is not None:
-            h2_p.parent.mkdir(parents=True, exist_ok=True)
         gfa_p = Path(out_gfa) if out_gfa is not None else None
-        if gfa_p is not None:
-            gfa_p.parent.mkdir(parents=True, exist_ok=True)
         gfa_ns_p = Path(out_gfa_noseq) if out_gfa_noseq is not None else None
-        if gfa_ns_p is not None:
-            gfa_ns_p.parent.mkdir(parents=True, exist_ok=True)
         gfa_h1_p = Path(out_gfa_hap1) if out_gfa_hap1 is not None else None
-        if gfa_h1_p is not None:
-            gfa_h1_p.parent.mkdir(parents=True, exist_ok=True)
         gfa_h2_p = Path(out_gfa_hap2) if out_gfa_hap2 is not None else None
-        if gfa_h2_p is not None:
-            gfa_h2_p.parent.mkdir(parents=True, exist_ok=True)
         ckpt_p = Path(checkpoint_dir) if checkpoint_dir is not None else None
+        hdir_p = Path(haplotypes_dir) if haplotypes_dir is not None else None
+        joins_p = Path(out_unphased_joins) if out_unphased_joins is not None else None
+        st_opt_p = Path(out_stats) if out_stats is not None else None
+
+        _check_output_file_path(pri_p, "--primary")
+        _check_output_file_path(h1_p, "--out-hap1")
+        _check_output_file_path(h2_p, "--out-hap2")
+        _check_output_file_path(gfa_p, "--gfa")
+        _check_output_file_path(gfa_ns_p, "--gfa-noseq")
+        _check_output_file_path(gfa_h1_p, "--gfa-hap1")
+        _check_output_file_path(gfa_h2_p, "--gfa-hap2")
+        _check_output_file_path(joins_p, "--unphased-joins")
+        _check_output_file_path(st_opt_p, "--stats")
+        _check_output_dir_path(ckpt_p, "--checkpoint-dir")
+        _check_output_dir_path(hdir_p, "--haplotypes-dir")
+
+        if not stdout_mode:
+            out_fa.parent.mkdir(parents=True, exist_ok=True)
+        for p in (pri_p, h1_p, h2_p, gfa_p, gfa_ns_p, gfa_h1_p, gfa_h2_p, joins_p):
+            if p is not None:
+                p.parent.mkdir(parents=True, exist_ok=True)
         if ckpt_p is not None:
             ckpt_p.mkdir(parents=True, exist_ok=True)
-        hdir_p = Path(haplotypes_dir) if haplotypes_dir is not None else None
         if hdir_p is not None:
             hdir_p.mkdir(parents=True, exist_ok=True)
-        joins_p = Path(out_unphased_joins) if out_unphased_joins is not None else None
-        if joins_p is not None:
-            joins_p.parent.mkdir(parents=True, exist_ok=True)
 
         cleanup_stats = False
-        if out_stats is not None:
-            st_p = Path(out_stats)
+        if st_opt_p is not None:
+            st_p = st_opt_p
             st_p.parent.mkdir(parents=True, exist_ok=True)
         else:
             fd, tmp_name = tempfile.mkstemp(prefix="carina_stats_", suffix=".json")
@@ -287,12 +352,21 @@ class CarinaAssembler:
             st_p = Path(tmp_name)
             cleanup_stats = True
 
+        tmp_stdout_fa: Path | None = None
+        if stdout_mode:
+            fd_fa, tmp_fa_name = tempfile.mkstemp(prefix="carina_stdout_", suffix=".fa")
+            os.close(fd_fa)
+            tmp_stdout_fa = Path(tmp_fa_name)
+            core_out_fa = tmp_stdout_fa
+        else:
+            core_out_fa = out_fa
+
         cmd = [
             str(self.core_bin),
             "--reads",
             str(r1),
             "--out",
-            str(out_fa),
+            str(core_out_fa),
             "--stats",
             str(st_p),
             "--threads",
@@ -343,48 +417,63 @@ class CarinaAssembler:
 
         t0 = time.perf_counter()
         stderr_lines: list[str] = []
-        with subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            pass_fds=inherited,
-        ) as proc:
-            assert proc.stderr is not None
-            for line in proc.stderr:
-                stderr_lines.append(line)
-                if not quiet:
-                    sys.stderr.write(line)
-                    sys.stderr.flush()
-            proc.wait()
-            returncode = proc.returncode
-        elapsed = time.perf_counter() - t0
-        stderr_text = "".join(stderr_lines)
-        if returncode != 0:
+        try:
+            with subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                pass_fds=inherited,
+            ) as proc:
+                assert proc.stderr is not None
+                for line in proc.stderr:
+                    stderr_lines.append(line)
+                    if not quiet:
+                        sys.stderr.write(line)
+                        sys.stderr.flush()
+                proc.wait()
+                returncode = proc.returncode
+            elapsed = time.perf_counter() - t0
+            stderr_text = "".join(stderr_lines)
+            if returncode != 0:
+                raise RuntimeError(
+                    f"carina_core exited with code {returncode}:\n{stderr_text[-1000:]}"
+                )
+
+            for line in stderr_lines:
+                sline = line.rstrip("\r\n")
+                if sline.startswith("[WARNING] "):
+                    warnings.warn(sline.removeprefix("[WARNING] "), RuntimeWarning, stacklevel=2)
+
+            stats: dict[str, Any] = {}
+            if st_p.is_file() and st_p.stat().st_size > 0:
+                stats = json.loads(st_p.read_text(encoding="utf-8"))
+
+            if "n_contigs" in stats and ("total_bp" in stats or "total_len" in stats) and "n50" in stats:
+                n_ctgs = int(stats["n_contigs"])
+                tot_bp = int(stats.get("total_len", stats.get("total_bp", 0)))
+                n50 = int(stats["n50"])
+            else:
+                n_ctgs, tot_bp, n50 = _fasta_stats(core_out_fa)
+
+            if stdout_mode and tmp_stdout_fa is not None:
+                if hasattr(sys.stdout, "buffer"):
+                    sys.stdout.flush()
+                    with tmp_stdout_fa.open("rb") as fh_out:
+                        shutil.copyfileobj(fh_out, sys.stdout.buffer)
+                    sys.stdout.buffer.flush()
+                else:
+                    with tmp_stdout_fa.open("r", encoding="utf-8") as fh_out:
+                        shutil.copyfileobj(fh_out, sys.stdout)
+                    sys.stdout.flush()
+        finally:
             if cleanup_stats and st_p.exists():
                 st_p.unlink()
-            raise RuntimeError(
-                f"carina_core exited with code {returncode}:\n{stderr_text[-1000:]}"
-            )
+            if tmp_stdout_fa is not None and tmp_stdout_fa.exists():
+                tmp_stdout_fa.unlink()
 
-        for line in stderr_lines:
-            sline = line.rstrip("\r\n")
-            if sline.startswith("[WARNING] "):
-                warnings.warn(sline.removeprefix("[WARNING] "), RuntimeWarning, stacklevel=2)
-
-        stats: dict[str, Any] = {}
-        if st_p.is_file() and st_p.stat().st_size > 0:
-            stats = json.loads(st_p.read_text(encoding="utf-8"))
-        if cleanup_stats and st_p.exists():
-            st_p.unlink()
-
-        if "n_contigs" in stats and ("total_bp" in stats or "total_len" in stats) and "n50" in stats:
-            n_ctgs = int(stats["n_contigs"])
-            tot_bp = int(stats.get("total_len", stats.get("total_bp", 0)))
-            n50 = int(stats["n50"])
-        else:
-            n_ctgs, tot_bp, n50 = _fasta_stats(out_fa)
+        hap_ext = ".fa.gz" if (not stdout_mode and out_fa_str.lower().endswith(".gz")) else ".fa"
         return AssemblyResult(
             fasta_path=out_fa,
             gfa_path=gfa_p,
@@ -408,7 +497,7 @@ class CarinaAssembler:
             haplotypes_dir=hdir_p,
             inferred_ploidy=int(stats.get("inferred_ploidy", 0)),
             haplotype_paths=tuple(
-                hdir_p / f"hap{i}{'.fa.gz' if str(out_fa).endswith('.gz') else '.fa'}"
+                hdir_p / f"hap{i}{hap_ext}"
                 for i in range(1, int(stats.get("inferred_ploidy", 0)) + 1)
             ) if hdir_p is not None else (),
             trio_mode=("full_trio" if stats.get("trio_mode") is True else ("proband_only" if stats.get("trio_mode") is False else str(stats.get("trio_mode", "full_trio" if hap1_yak is not None else "proband_only")))),

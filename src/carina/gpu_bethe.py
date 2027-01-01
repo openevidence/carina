@@ -53,9 +53,30 @@ def _calibrate_beta_cpu(J: np.ndarray, n_bisect: int = 36) -> float:
     return 0.5 * (lo + hi) / max_j
 
 
+def _validate_coupling_matrix(J: np.ndarray) -> np.ndarray:
+    J_arr = np.asarray(J, dtype=np.float64)
+    if J_arr.ndim != 2 or J_arr.shape[0] != J_arr.shape[1]:
+        raise ValueError(f"Expected 2D square coupling matrix J of shape (N, N), got {J_arr.shape}")
+    if not np.all(np.isfinite(J_arr)):
+        raise ValueError("Coupling matrix J must contain only finite values (no NaN or Inf)")
+    if not np.allclose(J_arr, J_arr.T, rtol=1e-9, atol=1e-12):
+        raise ValueError("Coupling matrix J must be symmetric")
+    return J_arr.copy()
+
+
+def _validate_beta(beta: float | None) -> float | None:
+    if beta is None:
+        return None
+    b = float(beta)
+    if not np.isfinite(b) or b < 0.0:
+        raise ValueError(f"beta must be a finite non-negative float, got {beta!r}")
+    return b
+
+
 def build_bethe_hessian_cpu(J: np.ndarray, beta: float | None = None) -> tuple[np.ndarray, float]:
     """Construct the weighted Bethe-Hessian matrix on CPU (float64)."""
-    J = np.asarray(J, dtype=np.float64).copy()
+    J = _validate_coupling_matrix(J)
+    beta = _validate_beta(beta)
     np.fill_diagonal(J, 0.0)
     if beta is None:
         beta = _calibrate_beta_cpu(J)
@@ -154,7 +175,8 @@ def bethe_hessian_spectral_rank(
     cross_cut_thr: float = -0.25,
 ) -> tuple[int, np.ndarray, float]:
     """Compute local allelic rank K_loc in {1..6} on CPU, filtering ferromagnetic mean modes."""
-    J_arr = np.asarray(J, dtype=np.float64).copy()
+    J_arr = _validate_coupling_matrix(J)
+    beta = _validate_beta(beta)
     np.fill_diagonal(J_arr, 0.0)
     H, beta_used = build_bethe_hessian_cpu(J_arr, beta=beta)
     evals, evecs = np.linalg.eigh(H)
@@ -173,7 +195,15 @@ def bethe_hessian_spectral_rank_batch(
     J_arr = np.asarray(J_batch, dtype=np.float64)
     if J_arr.ndim != 3 or J_arr.shape[1] != J_arr.shape[2]:
         raise ValueError(f"Expected J_batch shape (B, N, N), got {J_arr.shape}")
+    if not np.all(np.isfinite(J_arr)):
+        raise ValueError("Coupling matrices in J_batch must contain only finite values (no NaN or Inf)")
+    if not np.allclose(J_arr, np.swapaxes(J_arr, 1, 2), rtol=1e-9, atol=1e-12):
+        raise ValueError("Coupling matrices in J_batch must be symmetric")
     B, N, _ = J_arr.shape
+    if betas is not None:
+        b_arr = np.asarray(betas, dtype=np.float64)
+        if b_arr.shape != (B,) or not np.all(np.isfinite(b_arr)) or np.any(b_arr < 0.0):
+            raise ValueError(f"betas must be a finite non-negative 1D array of length {B}")
 
     use_cuda = False
     torch = None

@@ -5,6 +5,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from setuptools import Distribution, setup
 from setuptools.command.build_py import build_py as _build_py
@@ -35,13 +36,34 @@ class BuildCarinaCore(_build_py):
                 capture_output=True,
                 text=True,
             )
-            cmd.append("-fopenmp" if omp_probe.returncode == 0 else "-Wno-unknown-pragmas")
+            if omp_probe.returncode == 0:
+                cmd.append("-fopenmp")
+            else:
+                warnings.warn(
+                    "OpenMP support not detected in C++ compiler; building carina_core single-threaded.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                cmd.append("-Wno-unknown-pragmas")
         else:
             for prefix in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
                 if os.path.isdir(prefix):
-                    cmd.extend(["-Xpreprocessor", "-fopenmp", f"-I{prefix}/include", f"-L{prefix}/lib", "-lomp"])
+                    cmd.extend([
+                        "-Xpreprocessor",
+                        "-fopenmp",
+                        f"-I{prefix}/include",
+                        f"-L{prefix}/lib",
+                        f"-Wl,-rpath,{prefix}/lib",
+                        "-lomp",
+                    ])
                     break
             else:
+                warnings.warn(
+                    "Homebrew libomp not found; building carina_core single-threaded. "
+                    "Install OpenMP with `brew install libomp` for multi-threaded assembly.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 cmd.append("-Wno-unknown-pragmas")
         if os.environ.get("CIBUILDWHEEL") != "1":
             seen_p: set[Path] = set()
@@ -61,6 +83,10 @@ class BuildCarinaCore(_build_py):
                         cmd.append(f"-Wl,-rpath,{cand / 'lib'}")
         cmd.extend([str(src_cpp), "-o", str(out_bin), "-lz"])
         subprocess.run(cmd, check=True)
+        strip_bin = shutil.which("strip")
+        if strip_bin:
+            strip_args = [strip_bin, "-x", str(out_bin)] if platform.system() == "Darwin" else [strip_bin, "--strip-all", str(out_bin)]
+            subprocess.run(strip_args, check=True)
         os.chmod(out_bin, 0o755)
 
 

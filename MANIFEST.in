@@ -2,3 +2,7 @@ recursive-include src/carina/cpp *.hpp *.cpp
 recursive-include tests *.py *.cpp *.hpp
 recursive-include tests/data *
 include benchmarks/reproduce.py
+include benchmarks/reproduce_public.py
+include THIRD_PARTY_NOTICES.md
+include CONSTANT_INVENTORY.md
+include CITATION.cff

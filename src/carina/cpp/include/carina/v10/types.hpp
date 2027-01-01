@@ -316,7 +316,7 @@ struct GfaAlign {
     std::string seg;
     uint64_t pos = 0;
     char orient = '+';
-    uint32_t read_id = 0;
+    const std::string* read = nullptr; // its name
     uint32_t r_beg = 0;
     uint32_t r_end = 0;
 };

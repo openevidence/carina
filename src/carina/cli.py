@@ -28,8 +28,8 @@ def main(argv: list[str] | None = None) -> int:
     p_asm.add_argument("--ul", action="append", default=None, help="Optional ONT ultra-long reads (FASTQ/FASTA/BAM/uBAM/.gz; repeatable or comma-separated).")
     p_asm.add_argument("--h1", action="append", default=None, help="Optional paired-end Hi-C R1 reads (FASTQ/FASTA/BAM/uBAM/.gz; repeatable or comma-separated; requires --h2).")
     p_asm.add_argument("--h2", action="append", default=None, help="Optional paired-end Hi-C R2 reads (FASTQ/FASTA/BAM/uBAM/.gz; repeatable or comma-separated; requires --h1).")
-    p_asm.add_argument("-o", "--out", required=True, help="Output phased contigs FASTA path.")
-    p_asm.add_argument("--primary", default=None, help="Optional output primary assembly FASTA (external-memory mode).")
+    p_asm.add_argument("-o", "--out", required=True, help="Output phased contigs FASTA path (.gz supported; use '-' or '/dev/stdout' for stdout).")
+    p_asm.add_argument("--primary", default=None, help="Optional output deduplicated primary assembly FASTA (long-read mode).")
     p_asm.add_argument("--out-hap1", "--hap1", dest="out_hap1", default=None, help="Optional output Hap1 (paternal/H1) FASTA path.")
     p_asm.add_argument("--out-hap2", "--hap2", dest="out_hap2", default=None, help="Optional output Hap2 (maternal/H2) FASTA path.")
     p_asm.add_argument("--gfa", default=None, help="Optional output post-polish, post-Hi-C GFA v1.0 assembly graph path.")
@@ -61,6 +61,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "assemble":
+        stdout_mode = str(args.out) in ("-", "/dev/stdout")
+        if args.pbx_qc and stdout_mode and not args.primary:
+            print("--pbx-qc requires a file output path for --out or --primary (cannot read stdout FASTA)", file=sys.stderr)
+            return 2
         try:
             res = assemble(
                 reads=args.reads,
@@ -78,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
                 hic2=args.h2,
                 tmp_dir=args.tmp_dir,
                 checkpoint_dir=args.checkpoint_dir,
-            haplotypes_dir=args.haplotypes_dir,
+                haplotypes_dir=args.haplotypes_dir,
                 external_mem=args.external_mem,
                 out_gfa=args.gfa,
                 out_gfa_noseq=args.gfa_noseq,
@@ -102,6 +106,10 @@ def main(argv: list[str] | None = None) -> int:
             "gfa_hap1": str(res.gfa_hap1_path) if res.gfa_hap1_path else None,
             "gfa_hap2": str(res.gfa_hap2_path) if res.gfa_hap2_path else None,
             "unphased_joins": str(res.unphased_joins_path) if res.unphased_joins_path else None,
+            "haplotypes_dir": str(res.haplotypes_dir) if res.haplotypes_dir else None,
+            "haplotype_paths": [str(p) for p in res.haplotype_paths],
+            "checkpoint_dir": str(res.checkpoint_dir) if res.checkpoint_dir else None,
+            "inferred_ploidy": res.inferred_ploidy,
             "trio_mode": res.trio_mode,
             "n_contigs": res.n_contigs,
             "total_bp": res.total_bp,
@@ -112,6 +120,9 @@ def main(argv: list[str] | None = None) -> int:
             "elapsed_s": res.elapsed_s,
         }
         if args.pbx_qc:
+            if stdout_mode and not res.primary_fasta_path:
+                print("--pbx-qc requires a file output path for --out or --primary (cannot read stdout FASTA)", file=sys.stderr)
+                return 2
             qc_fa = res.primary_fasta_path or res.fasta_path
             try:
                 payload["pbx_qc"] = evaluate_assembly_against_pbx(
@@ -123,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
             except (PbxError, FileNotFoundError, ValueError, OSError) as exc:
                 print(str(exc), file=sys.stderr)
                 return 2
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2), file=(sys.stderr if stdout_mode else sys.stdout))
         return 0
 
     if args.command == "pbx-qc":

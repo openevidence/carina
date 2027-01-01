@@ -613,6 +613,10 @@ public:
 template <class Visit>
 static inline bool visit_reads(const std::string& path, const Visit& visit) {
     if (carina::is_bam_file(path)) return carina::visit_bam(path, visit);
+    if (carina::has_gz_suffix(path)) {
+        struct stat st{};
+        if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) return false;
+    }
     gzFile gz = gzopen(path.c_str(), "rb");
     if (!gz) return false;
     gzbuffer(gz, 4 << 20);
@@ -623,86 +627,95 @@ static inline bool visit_reads(const std::string& path, const Visit& visit) {
         if (line.empty()) continue;
         if (line[0] == '@') {
             whole = carina::gz_readline(gz, seq, buf) && carina::gz_readline(gz, plus, buf) && carina::gz_readline(gz, qual, buf)
-                 && !plus.empty() && plus[0] == '+' && qual.size() == seq.size();
+                 && !plus.empty() && plus[0] == '+' && qual.size() == seq.size()
+                 && carina::is_valid_iupac_seq(seq);
             if (whole && !seq.empty()) more = visit(std::move(seq), std::move(qual));
             seq.clear();
         } else if (line[0] == '>') {
             seq.clear();
-            while (more && carina::gz_readline(gz, line, buf)) {
+            while (more && whole && carina::gz_readline(gz, line, buf)) {
                 if (line.empty()) continue;
-                if (line[0] != '>') { seq += line; continue; }
+                if (line[0] != '>') {
+                    if (!carina::is_valid_iupac_seq(line)) { whole = false; break; }
+                    seq += line;
+                    continue;
+                }
                 if (!seq.empty()) more = visit(std::move(seq), std::string());
                 seq.clear();
             }
-            if (more && !seq.empty()) more = visit(std::move(seq), std::string());
+            if (whole && more && !seq.empty()) more = visit(std::move(seq), std::string());
             break;
         } else {
             whole = false; // neither format
         }
     }
-    if (!more) { gzclose(gz); return true; }
+    if (!more) { gzclose(gz); return whole; }
     int gz_err = Z_OK;
     gzerror(gz, &gz_err);
     const bool at_end = gzeof(gz) != 0 && (gz_err == Z_OK || gz_err == Z_STREAM_END);
     return gzclose(gz) == Z_OK && at_end && whole;
 }
 
-// The reads of all files, each in the smaller one of its two orientations and split where a base is not known. A store is sorted by what
-// its reads are, so that nothing depends on the order of the input or on the strand that was read. Pieces of kLongRead bases or more can
-// overlap each other: they make the assembly. Shorter ones only tell what is right where they fit. Of a quality string the decade of the
-// stated error probability is kept for every run; where a file has none, or all are of the best class, nothing is stored.
-// `in_file`: how many reads every file has.
+// A read as the stores keep it: in the smaller one of its two orientations, split where a base is not known.
+struct PackedRead {
+    std::vector<uint8_t> bytes;
+    uint32_t len = 0, rle_len = 0;
+    uint32_t from = 0; // of the read as it is in the file: where this piece of it begins
+    bool flipped = false, with_quality = false;
+    carina::Hash128 h;
+};
+// Pieces of kLongRead bases or more can overlap each other: they make the assembly. Shorter ones only tell what is right where they
+// fit. Of a quality string the decade of the stated error probability is kept for every run; where a file has none, or all are of the
+// best class, nothing is stored.
 constexpr size_t kLongRead = 605, kShortRead = 50;
+static inline void pack_read(const std::string& raw, const std::string& stated, std::vector<PackedRead>& out) {
+    auto known = [&](size_t k) { return std::strchr("ACGTacgt", raw[k]) != nullptr && raw[k] != 0; };
+    for (size_t at = 0; at < raw.size(); ) {
+        if (!known(at)) { ++at; continue; }
+        const size_t beg = at;
+        size_t end = at; // behind the last base that is known
+        for (; at < raw.size() && at - end < kShortRead; ++at) if (known(at)) end = at + 1;
+        if (end - beg < kShortRead) continue;
+        std::string s = carina::normalize_seq_keep_n(raw.substr(beg, end - beg)), rc = carina::revcomp_keep_n(s);
+        PackedRead r;
+        r.from = (uint32_t)beg;
+        r.flipped = rc < s;
+        if (r.flipped) s.swap(rc);
+        for (size_t k = 1; k < s.size(); ++k) if (s[k] == 'N') s[k] = s[k - 1];
+        r.len = (uint32_t)s.size();
+        r.h = fast_hash_seq128(s);
+        r.rle_len = pack_dna_2bit(s, r.bytes);
+        if (stated.size() == raw.size()) {
+            std::vector<uint8_t> classes;
+            for (size_t k = 0; k < s.size(); ++k) {
+                const uint8_t c = quality_class(stated[r.flipped ? end - 1 - k : beg + k]);
+                if (k == 0 || s[k] != s[k - 1]) classes.push_back(c); else classes.back() = std::max(classes.back(), c);
+            }
+            const size_t bases = r.bytes.size();
+            r.with_quality = pack_quality(classes, r.bytes);
+            // reads of the same bases are told apart by their qualities
+            for (size_t k = bases; k < r.bytes.size(); ++k) r.h.h2 = carina::splitmix64(r.h.h2 ^ r.bytes[k]);
+        }
+        out.push_back(std::move(r));
+    }
+}
+
+// The reads of all files. A store is sorted by what its reads are, so that nothing depends on the order of the input or on the strand
+// that was read. `in_file`: how many reads every file has.
 static inline bool load_reads(const std::vector<std::string>& paths, const std::string& directory, PackedReadStore& longer, PackedReadStore& shorter, [[maybe_unused]] int n_threads, std::vector<size_t>* in_file = nullptr) {
     if (!longer.open_for_write(directory + "/raw_reads.2bit", true) || !shorter.open_for_write(directory + "/short_reads.2bit", true)) {
         std::cerr << "[ERROR] Cannot write reads to " << directory << "\n";
         return false;
     }
-    struct Packed {
-        std::vector<uint8_t> bytes;
-        uint32_t len = 0, rle_len = 0;
-        bool flipped = false, with_quality = false;
-        carina::Hash128 h;
-    };
     constexpr size_t kBatchBases = 64 << 20;
     using Batch = std::vector<std::pair<std::string, std::string>>;
-    std::vector<std::vector<Packed>> packed;
+    std::vector<std::vector<PackedRead>> packed;
     auto pack_batch = [&](const Batch& batch) {
         packed.resize(std::max(packed.size(), batch.size()));
         #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 16)
+        for (size_t i = 0; i < batch.size(); ++i) pack_read(batch[i].first, batch[i].second, packed[i]);
         for (size_t i = 0; i < batch.size(); ++i) {
-            const auto& [raw, stated] = batch[i];
-            auto known = [&](size_t k) { return std::strchr("ACGTacgt", raw[k]) != nullptr && raw[k] != 0; };
-            for (size_t at = 0; at < raw.size(); ) {
-                if (!known(at)) { ++at; continue; }
-                const size_t beg = at;
-                size_t end = at; // behind the last base that is known
-                for (; at < raw.size() && at - end < kShortRead; ++at) if (known(at)) end = at + 1;
-                if (end - beg < kShortRead) continue;
-                std::string s = carina::normalize_seq_keep_n(raw.substr(beg, end - beg)), rc = carina::revcomp_keep_n(s);
-                Packed r;
-                r.flipped = rc < s;
-                if (r.flipped) s.swap(rc);
-                for (size_t k = 1; k < s.size(); ++k) if (s[k] == 'N') s[k] = s[k - 1];
-                r.len = (uint32_t)s.size();
-                r.h = fast_hash_seq128(s);
-                r.rle_len = pack_dna_2bit(s, r.bytes);
-                if (stated.size() == raw.size()) {
-                    std::vector<uint8_t> classes;
-                    for (size_t k = 0; k < s.size(); ++k) {
-                        const uint8_t c = quality_class(stated[r.flipped ? end - 1 - k : beg + k]);
-                        if (k == 0 || s[k] != s[k - 1]) classes.push_back(c); else classes.back() = std::max(classes.back(), c);
-                    }
-                    const size_t bases = r.bytes.size();
-                    r.with_quality = pack_quality(classes, r.bytes);
-                    // reads of the same bases are told apart by their qualities
-                    for (size_t k = bases; k < r.bytes.size(); ++k) r.h.h2 = carina::splitmix64(r.h.h2 ^ r.bytes[k]);
-                }
-                packed[i].push_back(std::move(r));
-            }
-        }
-        for (size_t i = 0; i < batch.size(); ++i) {
-            for (const Packed& r : packed[i]) (r.len >= kLongRead ? longer : shorter).append_packed(r.bytes.data(), r.bytes.size(), r.len, r.rle_len, 0.0f, 0, r.flipped, r.h, 0, r.with_quality);
+            for (const PackedRead& r : packed[i]) (r.len >= kLongRead ? longer : shorter).append_packed(r.bytes.data(), r.bytes.size(), r.len, r.rle_len, 0.0f, 0, r.flipped, r.h, 0, r.with_quality);
             packed[i].clear();
         }
     };
@@ -956,6 +969,46 @@ public:
         }
         std::fclose(fp);
         return bounds_from_hist(hist_mass.data(), hist_cnt.data(), HIST_MAX, total_mass, ge5_mass, max_possible);
+    }
+
+    static bool validate_yak_headers(const std::string& hap1_yak_path, const std::string& hap2_yak_path) {
+        const int fd1 = ::open(hap1_yak_path.c_str(), O_RDONLY);
+        const int fd2 = ::open(hap2_yak_path.c_str(), O_RDONLY);
+        auto close_fds = [&]() {
+            if (fd1 >= 0) ::close(fd1);
+            if (fd2 >= 0) ::close(fd2);
+        };
+        if (fd1 < 0 || fd2 < 0) {
+            close_fds();
+            std::cerr << "[ERROR] Cannot open Trio yak files: " << hap1_yak_path << " / " << hap2_yak_path << "\n";
+            return false;
+        }
+        struct stat st1{}, st2{};
+        if (::fstat(fd1, &st1) != 0 || ::fstat(fd2, &st2) != 0 ||
+            !S_ISREG(st1.st_mode) || !S_ISREG(st2.st_mode) ||
+            st1.st_size < 16 || st2.st_size < 16) {
+            close_fds();
+            std::cerr << "[ERROR] Invalid or truncated YAK\\2 binary files\n";
+            return false;
+        }
+        uint8_t raw_hdr1[16], raw_hdr2[16];
+        uint32_t h1[3], h2[3];
+        if (!pread_exact(fd1, raw_hdr1, 16, 0) || !pread_exact(fd2, raw_hdr2, 16, 0) ||
+            std::memcmp(raw_hdr1, "YAK\2", 4) != 0 || std::memcmp(raw_hdr2, "YAK\2", 4) != 0) {
+            close_fds();
+            std::cerr << "[ERROR] Invalid or mismatched YAK\\2 binary files\n";
+            return false;
+        }
+        std::memcpy(h1, raw_hdr1 + 4, 12);
+        std::memcpy(h2, raw_hdr2 + 4, 12);
+        if (h1[0] != h2[0] || h1[1] != h2[1] || h1[2] != h2[2] ||
+            h1[0] < 1 || h1[0] > 31 || h1[1] > 20 || h1[2] < 1 || h1[2] > 32) {
+            close_fds();
+            std::cerr << "[ERROR] Invalid or mismatched YAK\\2 binary files\n";
+            return false;
+        }
+        close_fds();
+        return true;
     }
 
     bool load_trio_yaks(const std::string& hap1_yak_path, const std::string& hap2_yak_path, int n_threads = 0) {

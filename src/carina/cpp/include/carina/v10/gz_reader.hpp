@@ -346,6 +346,11 @@ public:
         close();
         if (!file_.open(path)) return close(), false;
         size_ = file_.size();
+        if (size_ == 0 && path.size() >= 3 && path[path.size() - 3] == '.' &&
+            (path[path.size() - 2] == 'g' || path[path.size() - 2] == 'G') &&
+            (path[path.size() - 1] == 'z' || path[path.size() - 1] == 'Z')) {
+            return close(), false;
+        }
         packed_ = file_.reach(2) >= 2 && file_.data()[0] == 0x1F && file_.data()[1] == 0x8B;
         part_bytes_ = std::max<size_t>(256, part_bytes);
         n_parts_ = (size_ + part_bytes_ - 1) / part_bytes_;

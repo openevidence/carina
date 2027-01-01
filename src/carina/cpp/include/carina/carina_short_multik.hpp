@@ -4996,6 +4996,18 @@ inline bool write_fasta(const std::string& path, const std::vector<std::string>&
         }
         return ::gzclose(gz) == Z_OK && ok;
     }
+    if (path == "-") {
+        for (size_t i = 0; i < ctgs.size(); ++i) {
+            std::cout << ">ctg" << (i + 1) << " LN=" << ctgs[i].size() << "\n";
+            const auto& s = ctgs[i];
+            for (size_t p = 0; p < s.size(); p += 80) {
+                std::cout.write(s.data() + p, static_cast<std::streamsize>(std::min<size_t>(80, s.size() - p)));
+                std::cout.put('\n');
+            }
+        }
+        std::cout.flush();
+        return std::cout.good();
+    }
     std::ofstream out(path);
     if (!out.is_open()) {
         std::cerr << "[ERROR] Cannot write output FASTA: " << path << "\n";
@@ -5013,18 +5025,107 @@ inline bool write_fasta(const std::string& path, const std::vector<std::string>&
     return out.good();
 }
 
-inline bool write_gfa(const std::string& path, const std::vector<std::string>& ctgs, double depth_est = 1.0, bool noseq = false) {
+// How many reads lie over a base of each contig on average: so often the reads have its 31-mers, and every read lacks as many of them as
+// it is short of one for each of its bases. A word that several contigs share counts for each in equal parts. Of more words than a table
+// holds a sample is taken. `usual`: for contigs without a word.
+inline std::vector<double> contig_depths(const ReadPool& pool, const std::vector<std::string>& contigs, double usual, [[maybe_unused]] int n_threads) {
+    constexpr int k = 31;
+    constexpr uint64_t all = (1ULL << (2 * k)) - 1ULL, kTable = 1ULL << 26;
+    uint64_t total = 0, sample = 0, bases = 0, words = 0;
+    for (const auto& s : contigs) total += s.size();
+    while (total / (sample + 1) > kTable) sample = 2 * sample + 1;
+    auto each_word = [&](const auto& code, size_t n, const auto& visit) {
+        uint64_t forward = 0, back = 0;
+        int run = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t c = code(i);
+            if (c > 3u) { run = 0; continue; }
+            forward = ((forward << 2) | c) & all;
+            back = (back >> 2) | ((3ULL - c) << (2 * (k - 1)));
+            if (++run < k) continue;
+            const uint64_t word = std::min(forward, back);
+            if ((carina::splitmix64(word) & sample) == 0ULL) visit(word);
+        }
+    };
+    auto of_contig = [&](size_t i) { return [&s = contigs[i]](size_t at) { return char_to_base(s[at]); }; };
+    std::vector<uint64_t> table; // every occurrence in a contig
+    for (size_t i = 0; i < contigs.size(); ++i) each_word(of_contig(i), contigs[i].size(), [&](uint64_t word) { table.push_back(word); });
+    std::sort(table.begin(), table.end());
+    std::vector<uint32_t> seen(table.size(), 0u); // at the first occurrence: how often the reads have the word
+    #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1024) reduction(+:bases, words)
+    for (size_t r = 0; r < pool.n_reads(); ++r) {
+        const uint8_t* const read = pool.read_ptr(r);
+        const size_t n = pool.read_len(r);
+        if (n < (size_t)k) continue;
+        bases += n;
+        words += n - k + 1;
+        each_word([&](size_t at) { return read[at]; }, n, [&](uint64_t word) {
+            const auto it = std::lower_bound(table.begin(), table.end(), word);
+            if (it == table.end() || *it != word) return;
+            #pragma omp atomic
+            ++seen[(size_t)(it - table.begin())];
+        });
+    }
+    std::vector<double> depth(contigs.size(), std::max(1.0, usual));
+    #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+    for (size_t i = 0; i < contigs.size(); ++i) {
+        double sum = 0.0, n = 0.0;
+        each_word(of_contig(i), contigs[i].size(), [&](uint64_t word) {
+            const auto [first, last] = std::equal_range(table.begin(), table.end(), word);
+            sum += (double)seen[(size_t)(first - table.begin())] / (double)(last - first);
+            n += 1.0;
+        });
+        if (n > 0.0 && words > 0) depth[i] = sum / n * (double)bases / (double)words;
+    }
+    return depth;
+}
+
+inline bool write_gfa(const std::string& path, const std::vector<std::string>& ctgs, const std::vector<double>& depths = {}, bool noseq = false) {
     if (path.empty()) return true;
+    if (carina::has_gz_suffix(path)) {
+        gzFile gz = ::gzopen(path.c_str(), "wb");
+        if (!gz) { std::cerr << "[ERROR] Cannot write output GFA: " << path << "\n"; return false; }
+        ::gzbuffer(gz, 1u << 20);
+        auto gz_put = [&](const char* p, size_t len) -> bool {
+            while (len > 0) {
+                const unsigned ch = (unsigned)std::min<size_t>(len, 1u << 28);
+                const int w = ::gzwrite(gz, p, ch);
+                if (w <= 0) return false;
+                p += w; len -= (size_t)w;
+            }
+            return true;
+        };
+        const char* hdr = "H\tVN:Z:1.0\n";
+        bool ok = gz_put(hdr, std::strlen(hdr));
+        char tag_buf[256];
+        for (size_t i = 0; i < ctgs.size() && ok; ++i) {
+            const double dp = i < depths.size() ? depths[i] : 1.0;
+            const std::string prefix = "S\tctg" + std::to_string(i + 1) + "\t";
+            const int n = std::snprintf(
+                tag_buf, sizeof(tag_buf),
+                "\tLN:i:%llu\trd:i:%lld\tKC:i:%lld\tdp:f:%.2f\tcc:i:1\thp:i:0\n",
+                (unsigned long long)ctgs[i].size(),
+                (long long)std::llround(dp),
+                (long long)std::llround(dp * (double)ctgs[i].size()),
+                dp);
+            if (n <= 0 || (size_t)n >= sizeof(tag_buf)) { ok = false; break; }
+            ok = gz_put(prefix.data(), prefix.size())
+              && (noseq ? gz_put("*", 1) : gz_put(ctgs[i].data(), ctgs[i].size()))
+              && gz_put(tag_buf, (size_t)n);
+        }
+        const int crc = ::gzclose(gz);
+        if (ok && crc == Z_OK) return true;
+        std::cerr << "[ERROR] Cannot write output GFA: " << path << "\n";
+        return false;
+    }
     std::ofstream out(path);
     out << "H\tVN:Z:1.0\n";
-    const double dp = std::max(1.0, depth_est);
-    const uint64_t rd_i = (uint64_t)std::llround(dp);
     for (size_t i = 0; i < ctgs.size(); ++i) {
-        const uint64_t kc_i = (uint64_t)std::llround(dp * (double)ctgs[i].size());
+        const double dp = i < depths.size() ? depths[i] : 1.0;
         out << "S\tctg" << (i + 1) << "\t" << (noseq ? std::string("*") : ctgs[i])
             << "\tLN:i:" << ctgs[i].size()
-            << "\trd:i:" << rd_i
-            << "\tKC:i:" << kc_i
+            << "\trd:i:" << std::llround(dp)
+            << "\tKC:i:" << std::llround(dp * (double)ctgs[i].size())
             << "\tdp:f:" << std::fixed << std::setprecision(2) << dp
             << "\tcc:i:1\thp:i:0\n";
     }
@@ -5041,7 +5142,7 @@ inline bool written(std::ofstream& out, const std::string& path) {
 } // namespace detail
 
 // ============================================================================
-// Public Entry Point. `depth`: receives the depth that the GFA states for every contig.
+// Public Entry Point. `depths`: receives how many reads lie over each contig, as the GFA states it.
 // ============================================================================
 inline int assemble_short_multik(
     detail::ReadPool pool,
@@ -5050,7 +5151,7 @@ inline int assemble_short_multik(
     const std::string& out_stats,
     int n_threads = 16,
     const std::string& out_gfa_noseq = "",
-    double* depth = nullptr)
+    std::vector<double>* depths = nullptr)
 {
 #if defined(__GLIBC__)
     mallopt(M_MMAP_THRESHOLD, 128 * 1024);
@@ -5066,7 +5167,7 @@ inline int assemble_short_multik(
     detail::SpectralProfile sp = detail::calibrate_spectrum(pool, n_threads);
     if (sp.is_null_noise || sp.k_ladder.empty()) {
         if (!detail::write_fasta(out_fa, {})) return 2;
-        if (!detail::write_gfa(out_gfa, {}, 1.0, false) || !detail::write_gfa(out_gfa_noseq, {}, 1.0, true)) return 2;
+        if (!detail::write_gfa(out_gfa, {}) || !detail::write_gfa(out_gfa_noseq, {}, {}, true)) return 2;
         if (!out_stats.empty()) {
             std::ofstream sf(out_stats);
             sf << "{\n  \"mode\": \"short_multik_expander\",\n  \"regimes_M\": 1,\n  \"status\": \"null_noise\",\n  \"n_contigs\": 0,\n  \"n_circular\": 0,\n  \"total_len\": 0,\n  \"n50\": 0,\n  \"wall_s\": "
@@ -5222,8 +5323,11 @@ inline int assemble_short_multik(
               << " (" << std::setprecision(2) << elapsed() << "s)\n";
 
     if (!detail::write_fasta(out_fa, res.contigs)) return 2;
-    if (!detail::write_gfa(out_gfa, res.contigs, sp.lambda_hap, false) || !detail::write_gfa(out_gfa_noseq, res.contigs, sp.lambda_hap, true)) return 2;
-    if (depth) *depth = std::max(1.0, sp.lambda_hap);
+    if (depths || !out_gfa.empty() || !out_gfa_noseq.empty()) {
+        std::vector<double> of = detail::contig_depths(pool, res.contigs, sp.lambda_hap, n_threads);
+        if (!detail::write_gfa(out_gfa, res.contigs, of) || !detail::write_gfa(out_gfa_noseq, res.contigs, of, true)) return 2;
+        if (depths) *depths = std::move(of);
+    }
 
     if (!out_stats.empty()) {
         std::ofstream sf(out_stats);
@@ -5264,7 +5368,7 @@ inline int assemble_short_multik_multi(
     const std::string& out_stats,
     int n_threads = 16,
     const std::string& out_gfa_noseq = "",
-    double* depth = nullptr)
+    std::vector<double>* depths = nullptr)
 {
     if (r1_paths.empty()) return 2;
     if (!r2_paths.empty() && r2_paths.size() != r1_paths.size()) {
@@ -5285,7 +5389,7 @@ inline int assemble_short_multik_multi(
         for (size_t i = 1; i < lane.offsets.size(); ++i) pool.offsets.push_back(base_off + lane.offsets[i]);
         pool.n_pairs += lane.n_pairs;
     }
-    return assemble_short_multik(std::move(pool), out_fa, out_gfa, out_stats, n_threads, out_gfa_noseq, depth);
+    return assemble_short_multik(std::move(pool), out_fa, out_gfa, out_stats, n_threads, out_gfa_noseq, depths);
 }
 
 inline int assemble_short_multik(
@@ -5296,11 +5400,11 @@ inline int assemble_short_multik(
     const std::string& out_stats,
     int n_threads = 16,
     const std::string& out_gfa_noseq = "",
-    double* depth = nullptr)
+    std::vector<double>* depths = nullptr)
 {
     std::vector<std::string> r1{fq1}, r2;
     if (!fq2.empty()) r2.push_back(fq2);
-    return assemble_short_multik_multi(r1, r2, out_fa, out_gfa, out_stats, n_threads, out_gfa_noseq, depth);
+    return assemble_short_multik_multi(r1, r2, out_fa, out_gfa, out_stats, n_threads, out_gfa_noseq, depths);
 }
 
 // The reads of several files that are shorter than `long_from`; those of the last files are the mates of those in `mates_of_last`, file
@@ -5314,7 +5418,7 @@ inline int assemble_short_part(
     const std::string& out_stats,
     int n_threads = 16,
     const std::string& out_gfa_noseq = "",
-    double* depth = nullptr)
+    std::vector<double>* depths = nullptr)
 {
     if (mates_of_last.size() > files.size()) return 2;
     const size_t unpaired = files.size() - mates_of_last.size();
@@ -5347,7 +5451,7 @@ inline int assemble_short_part(
         for (size_t i = 0; i < mates[0].n_reads(); ++i) for (const auto& m : mates) append(m, i);
     }
     for (size_t f = 0; f < unpaired; ++f) if (!load(files[f], pool, false)) return 2;
-    return assemble_short_multik(std::move(pool), out_fa, out_gfa, out_stats, n_threads, out_gfa_noseq, depth);
+    return assemble_short_multik(std::move(pool), out_fa, out_gfa, out_stats, n_threads, out_gfa_noseq, depths);
 }
 
 } // namespace carina_short

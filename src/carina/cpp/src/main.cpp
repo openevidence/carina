@@ -14,6 +14,7 @@
 #include "carina/v10/ul_hic_hooks.hpp"
 #include "carina/v10/unphased_joins.hpp"
 #include "carina/v10/read_choice.hpp"
+#include "carina/v10/read_sources.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -212,15 +213,29 @@ static bool spool_pipe(std::string& path, const std::string& directory) {
     return true;
 }
 
-// The contigs of the short-read engine, all read so many times, as two haplotype sets: FASTA and GFA, as far as these are wanted.
-static bool write_short_haplotypes(const std::vector<carina::v10::ContigRecord>& contigs, double depth, const std::array<std::string, 2>& fasta, const std::array<std::string, 2>& gfa) {
+static void print_usage(std::ostream& os) {
+    os << "Usage: carina_core --reads <fq1[.gz|.bam]> [--reads2 <fq2[.gz]>] "
+          "[--maternal <mat.fq.gz|.bam>] [--paternal <pat.fq.gz|.bam>] "
+          "[--hap1-yak <pat.yak> --hap2-yak <mat.yak>] "
+          "[--ul <ul.fq.gz>] [--h1 <hic_r1.fq.gz> --h2 <hic_r2.fq.gz>] "
+          "--out <out.fa[.gz]|-> [--primary <pri.fa[.gz]>] "
+          "[--out-hap1|--hap1 <h1.fa[.gz]>] [--out-hap2|--hap2 <h2.fa[.gz]>] "
+          "[--haplotypes-dir <dir>] [--checkpoint-dir <dir>] "
+          "[--gfa <out.gfa[.gz]>] [--gfa-noseq <out.noseq.gfa[.gz]>] "
+          "[--gfa-hap1 <h1.gfa[.gz]>] [--gfa-hap2 <h2.gfa[.gz]>] "
+          "[--unphased-joins <out.bed>] [--stats <out.json>] [--tmp-dir <dir>] "
+          "[--external-mem] [--threads N] [--help]\n";
+}
+
+// The contigs of the short-read engine, as two haplotype sets: FASTA and GFA, as far as these are wanted.
+static bool write_short_haplotypes(const std::vector<carina::v10::ContigRecord>& contigs, const std::array<std::string, 2>& fasta, const std::array<std::string, 2>& gfa) {
     if (fasta[0].empty() && fasta[1].empty() && gfa[0].empty() && gfa[1].empty()) return true;
     const auto sets = split_alleles(contigs);
     for (size_t h = 0; h < 2; ++h) {
         std::vector<carina::v10::GfaSeg> segments;
         std::vector<carina::v10::GfaLink> links;
         for (const auto& c : sets[h]) {
-            segments.push_back({c.name, c.seq, (float)depth, 1, (int8_t)(h + 1)});
+            segments.push_back({c.name, c.seq, (float)c.mean_depth, 1, (int8_t)(h + 1)});
             if (c.is_circular) links.push_back({c.name, '+', c.name, '+', 0});
         }
         const bool sequences = fasta[h].empty() || carina::v10::write_fasta_records(fasta[h], sets[h]);
@@ -231,9 +246,11 @@ static bool write_short_haplotypes(const std::vector<carina::v10::ContigRecord>&
     return true;
 }
 
-static bool read_contigs(const std::string& path, std::vector<carina::v10::ContigRecord>& contigs) {
+static bool read_contigs(const std::string& path, std::vector<carina::v10::ContigRecord>& contigs, const std::vector<double>& depths) {
     return carina_ext::visit_reads(path, [&](std::string&& s, std::string&&) {
-        contigs.push_back({"ctg_" + std::to_string(contigs.size() + 1), std::move(s)});
+        const size_t i = contigs.size();
+        contigs.push_back({"ctg_" + std::to_string(i + 1), std::move(s)});
+        if (i < depths.size()) contigs.back().mean_depth = depths[i];
         return true;
     });
 }
@@ -253,6 +270,10 @@ static int run(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+        if (a == "--help" || a == "-h") {
+            print_usage(std::cout);
+            return 0;
+        }
         if ((a == "--reads" || a == "-1") && i + 1 < argc) fq1_list.push_back(argv[++i]);
         else if ((a == "--reads2" || a == "-2") && i + 1 < argc) fq2_list.push_back(argv[++i]);
         else if ((a == "--out" || a == "-o") && i + 1 < argc) out_fa = argv[++i];
@@ -276,7 +297,17 @@ static int run(int argc, char** argv) {
         else if (a == "--h2" && i + 1 < argc) h2_list.push_back(argv[++i]);
         else if (a == "--tmp-dir" && i + 1 < argc) tmp_dir = argv[++i];
         else if (a == "--external-mem") force_ext_mem = true;
-        else if ((a == "--threads" || a == "-t") && i + 1 < argc) n_threads = std::max(1, std::atoi(argv[++i]));
+        else if ((a == "--threads" || a == "-t") && i + 1 < argc) {
+            const char* raw_t = argv[++i];
+            char* end_t = nullptr;
+            errno = 0;
+            long v = std::strtol(raw_t, &end_t, 10);
+            if (errno != 0 || end_t == raw_t || *end_t != '\0' || v < 1 || v > std::numeric_limits<int>::max()) {
+                std::cerr << "[ERROR] Invalid --threads value (must be an integer >= 1): " << raw_t << "\n";
+                return 2;
+            }
+            n_threads = (int)v;
+        }
         else {
             std::cerr << "[ERROR] Unknown argument: " << a << "\n";
             return 2;
@@ -285,13 +316,31 @@ static int run(int argc, char** argv) {
     auto read_paths = split_read_paths(fq1_list);
     auto read2_paths = split_read_paths(fq2_list);
     if (read_paths.empty() || out_fa.empty()) {
-        std::cerr << "Usage: carina_core --reads <fq1[.gz|.bam]> [--reads2 <fq2[.gz]>] "
-                     "[--maternal <mat.fq.gz|.bam>] [--paternal <pat.fq.gz|.bam>] "
-                     "[--hap1-yak <pat.yak> --hap2-yak <mat.yak>] "
-                     "[--ul <ul.fq.gz>] [--h1 <hic_r1.fq.gz> --h2 <hic_r2.fq.gz>] "
-                     "--out <out.fa> [--primary <pri.fa>] [--out-hap1|--hap1 <h1.fa>] [--out-hap2|--hap2 <h2.fa>] "
-                     "[--gfa <out.gfa>] [--unphased-joins <out.bed>] [--stats <out.json>] [--tmp-dir <dir>] [--external-mem] [--threads N]\n";
+        print_usage(std::cerr);
         return 2;
+    }
+    {
+        auto check_out_file = [](const std::string& p, const char* flag) -> bool {
+            if (p.empty() || p == "-") return true;
+            std::error_code ec;
+            if (std::filesystem::is_directory(p, ec) && !ec) {
+                std::cerr << "[ERROR] Output path for " << flag << " is an existing directory: " << p << "\n";
+                return false;
+            }
+            return true;
+        };
+        if (!check_out_file(out_fa, "--out") ||
+            !check_out_file(out_primary, "--primary") ||
+            !check_out_file(out_hap1, "--out-hap1") ||
+            !check_out_file(out_hap2, "--out-hap2") ||
+            !check_out_file(out_gfa, "--gfa") ||
+            !check_out_file(out_gfa_noseq, "--gfa-noseq") ||
+            !check_out_file(out_gfa_hap1, "--gfa-hap1") ||
+            !check_out_file(out_gfa_hap2, "--gfa-hap2") ||
+            !check_out_file(out_joins, "--unphased-joins") ||
+            !check_out_file(out_stats, "--stats")) {
+            return 2;
+        }
     }
     if (hap1_yak.empty() != hap2_yak.empty()) {
         std::cerr << "[ERROR] Both --hap1-yak and --hap2-yak must be supplied together for Trio .yak mode.\n";
@@ -327,6 +376,9 @@ static int run(int argc, char** argv) {
             return 2;
         }
     }
+    if (!hap1_yak.empty() && !carina_ext::TrioYakFilter::validate_yak_headers(hap1_yak, hap2_yak)) {
+        return 2;
+    }
     auto validate_ul_hic_headers = [&]() -> bool {
         auto check_one = [&](const std::string& rp, const char* label) -> bool {
             PeekFileResult pr = peek_seq_file(rp, 1u);
@@ -339,6 +391,8 @@ static int run(int argc, char** argv) {
         for (const auto& p : ul_paths) if (!check_one(p, "--ul")) return false;
         for (const auto& p : h1_paths) if (!check_one(p, "--h1")) return false;
         for (const auto& p : h2_paths) if (!check_one(p, "--h2")) return false;
+        if (!maternal_fq.empty() && !check_one(maternal_fq, "--maternal")) return false;
+        if (!paternal_fq.empty() && !check_one(paternal_fq, "--paternal")) return false;
         return true;
     };
 
@@ -464,18 +518,56 @@ static int run(int argc, char** argv) {
             return 2;
         }
         if (wants_long_read_output()) return 2;
-        double depth = 1.0;
-        int rc = carina_short::assemble_short_multik_multi(read_paths, read2_paths, out_fa, out_gfa, out_stats, n_threads, out_gfa_noseq, &depth);
-        if (rc == 0 && (!out_hap1.empty() || !out_hap2.empty() || !out_gfa_hap1.empty() || !out_gfa_hap2.empty())) {
+        std::vector<double> depths;
+        const bool want_short_haps = !out_hap1.empty() || !out_hap2.empty() || !out_gfa_hap1.empty() || !out_gfa_hap2.empty();
+        const bool per_haplotype = !out_gfa_hap1.empty() || !out_gfa_hap2.empty();
+        const bool sr_stdout = (out_fa == "-" || out_fa == "/dev/stdout");
+        std::string sr_out = out_fa;
+        if (sr_stdout && want_short_haps) {
+            std::error_code ec;
+            std::filesystem::path base = tmp_dir;
+            if (!tmp_dir.empty()) {
+                std::filesystem::create_directories(base, ec);
+                if (ec) {
+                    std::cerr << "[ERROR] Cannot create temporary directory: " << tmp_dir << "\n";
+                    return 2;
+                }
+            } else if (base = std::filesystem::temp_directory_path(ec); ec || base.empty()) {
+                base = "/tmp";
+            }
+            sr_out = (base / "carina_short_stdout.XXXXXX").string();
+            const int sfd = ::mkstemp(sr_out.data());
+            if (sfd < 0) {
+                std::cerr << "[ERROR] Cannot create temporary stdout spool file in: " << base.string() << "\n";
+                return 2;
+            }
+            ::close(sfd);
+            Scratch::paths.push_back(sr_out);
+        }
+        int rc = carina_short::assemble_short_multik_multi(read_paths, read2_paths, sr_out, out_gfa, out_stats, n_threads, out_gfa_noseq, per_haplotype ? &depths : nullptr);
+        if (rc == 0 && want_short_haps) {
             std::vector<carina::v10::ContigRecord> contigs;
-            if (!read_contigs(out_fa, contigs) || !write_short_haplotypes(contigs, depth, {out_hap1, out_hap2}, {out_gfa_hap1, out_gfa_hap2})) return 2;
+            if (!read_contigs(sr_out, contigs, depths) || !write_short_haplotypes(contigs, {out_hap1, out_hap2}, {out_gfa_hap1, out_gfa_hap2})) {
+                if (sr_stdout) std::remove(sr_out.c_str());
+                return 2;
+            }
+        }
+        if (sr_stdout && want_short_haps) {
+            if (rc == 0) {
+                std::ifstream fin(sr_out, std::ios::binary);
+                if (!fin) { std::remove(sr_out.c_str()); return 2; }
+                if (fin.peek() != std::ifstream::traits_type::eof()) std::cout << fin.rdbuf();
+                std::cout.flush();
+                if (!std::cout.good()) rc = 2;
+            }
+            std::remove(sr_out.c_str());
         }
         return rc;
     }
 
-    // Upfront header validation for ONT-UL / Hi-C (fails fast before EC on missing/corrupt files).
+    // Upfront header validation for ONT-UL / Hi-C / raw parental reads (fails fast before EC on missing/corrupt files).
     carina::v10::PhaseEvidence phase_ev;
-    if (has_ul_hic) {
+    if (has_ul_hic || has_raw_parents) {
         if (!validate_ul_hic_headers()) {
             return 2;
         }
@@ -496,7 +588,7 @@ static int run(int argc, char** argv) {
         bool created_tmp = false;
         bool tmp_already_created = false;
         if (tmp_dir.empty()) {
-            if (out_fa.rfind("/dev/", 0) == 0) {
+            if (out_fa == "-" || out_fa.rfind("/dev/", 0) == 0) {
                 std::error_code tec;
                 auto tbase = std::filesystem::temp_directory_path(tec);
                 if (tec || tbase.empty() || !std::filesystem::is_directory(tbase, tec)) tbase = "/tmp";
@@ -592,15 +684,17 @@ static int run(int argc, char** argv) {
             const HeldWords by_long(contigs, [](const auto& c) -> const std::string& { return c.seq; }, n_threads);
             const HeldWords::Count held = by_long.of(short_store, n_threads);
             if (2 * held.held >= held.all) return {};
-            const std::string fa = tmp_dir + (carina::v10::has_gz_suffix(out_fa) ? "/short.fa.gz" : "/short.fa"), gfa = out_gfa.empty() ? "" : tmp_dir + "/short.gfa",
-                              gfa_noseq = out_gfa_noseq.empty() ? "" : tmp_dir + "/short.noseq.gfa", stats = out_stats.empty() ? "" : tmp_dir + "/short.json";
+            const std::string fa = tmp_dir + (carina::v10::has_gz_suffix(out_fa) ? "/short.fa.gz" : "/short.fa"),
+                              gfa = out_gfa.empty() ? "" : tmp_dir + (carina::v10::has_gz_suffix(out_gfa) ? "/short.gfa.gz" : "/short.gfa"),
+                              gfa_noseq = out_gfa_noseq.empty() ? "" : tmp_dir + (carina::v10::has_gz_suffix(out_gfa_noseq) ? "/short.noseq.gfa.gz" : "/short.noseq.gfa"),
+                              stats = out_stats.empty() ? "" : tmp_dir + "/short.json";
             struct Remove {
                 std::array<std::string, 4> files;
                 ~Remove() { std::error_code ec; for (const auto& f : files) if (!f.empty()) std::filesystem::remove(f, ec); }
             } const at_end{{fa, gfa, gfa_noseq, stats}};
             std::vector<carina::v10::ContigRecord> others;
-            double depth = 1.0;
-            if (carina_short::assemble_short_part(first_mates, read2_paths, carina_ext::kLongRead, fa, gfa, stats, n_threads, gfa_noseq, &depth) != 0 || !read_contigs(fa, others)) return 2;
+            std::vector<double> depths;
+            if (carina_short::assemble_short_part(first_mates, read2_paths, carina_ext::kLongRead, fa, gfa, stats, n_threads, gfa_noseq, !out_gfa_hap1.empty() || !out_gfa_hap2.empty() ? &depths : nullptr) != 0 || !read_contigs(fa, others, depths)) return 2;
             const HeldWords by_short(others, [](const auto& c) -> const std::string& { return c.seq; }, n_threads);
             if (by_short.of(short_store, n_threads).held + by_short.of(raw_store, n_threads).held <= held.held + by_long.of(raw_store, n_threads).held) return {};
             const char* const needs_long = has_raw_parents || !hap1_yak.empty() ? "parental data" : has_ul_hic ? "--ul, --h1 and --h2" : !out_primary.empty() ? "--primary" : !out_joins.empty() ? "--unphased-joins" : !out_haps_dir.empty() ? "--haplotypes-dir" : nullptr;
@@ -614,12 +708,18 @@ static int run(int argc, char** argv) {
             for (const auto& [from, to] : {std::pair(fa, out_fa), std::pair(gfa, out_gfa), std::pair(gfa_noseq, out_gfa_noseq), std::pair(stats, out_stats)}) {
                 if (to.empty()) continue;
                 std::ifstream in(from, std::ios::binary);
-                std::ofstream out(to, std::ios::binary);
-                if (in.peek() != std::ifstream::traits_type::eof()) out << in.rdbuf();
-                out.flush();
-                if (!in || !out) { std::cerr << "[ERROR] Failed writing " << to << "\n"; return 2; }
+                if (to == "-") {
+                    if (in.peek() != std::ifstream::traits_type::eof()) std::cout << in.rdbuf();
+                    std::cout.flush();
+                    if (!in || !std::cout) { std::cerr << "[ERROR] Failed writing " << to << "\n"; return 2; }
+                } else {
+                    std::ofstream out(to, std::ios::binary);
+                    if (in.peek() != std::ifstream::traits_type::eof()) out << in.rdbuf();
+                    out.flush();
+                    if (!in || !out) { std::cerr << "[ERROR] Failed writing " << to << "\n"; return 2; }
+                }
             }
-            return write_short_haplotypes(others, depth, {out_hap1, out_hap2}, {out_gfa_hap1, out_gfa_hap2}) ? 0 : 2;
+            return write_short_haplotypes(others, {out_hap1, out_hap2}, {out_gfa_hap1, out_gfa_hap2}) ? 0 : 2;
         };
         // Nothing to assemble: no read has as many runs of equal bases as an overlap needs.
         if (std::none_of(raw_store.meta.begin(), raw_store.meta.end(), [](const auto& r) { return r.rle_len >= 250; })) {
@@ -872,8 +972,14 @@ static int run(int argc, char** argv) {
         std::vector<carina::v10::ContigPlace> joins;
         std::vector<carina::v10::JoinRow> join_rows; // one per contig and output file
         if (!out_joins.empty()) joins = carina::v10::locate_unphased_joins(asm_out);
+        const bool want_any_gfa = !out_gfa.empty() || !out_gfa_noseq.empty() || !out_gfa_hap1.empty() || !out_gfa_hap2.empty();
+        std::vector<std::pair<double, std::vector<std::pair<int32_t, int32_t>>>> laid; // for a GFA: how long every contig was, and where its reads lay
         if (!asm_out.all_contigs.empty()) {
             const size_t n_ctg = asm_out.all_contigs.size();
+            for (size_t ci = 0; want_any_gfa && ci < asm_out.all_layouts.size() && ci < n_ctg; ++ci) {
+                laid.push_back({(double)asm_out.all_contigs[ci].seq.size(), {}});
+                for (const auto& lr : asm_out.all_layouts[ci].reads) laid.back().second.push_back({lr.c_beg, lr.c_end});
+            }
             // Convert raw-bp ContigLayout [c_beg, c_end) to exact RLE indices in O(1) extra RAM per contig.
             if (asm_out.all_layouts.size() == n_ctg) {
                 std::vector<std::pair<int32_t, int32_t*>> pts;
@@ -991,7 +1097,7 @@ static int run(int argc, char** argv) {
                 {&short_store, short_store.empty() ? 0.0 : carina::v10::estimate_hpc_spectrum_from_store(short_store, n_threads).emp_eps_hpc, true},
                 tmp_dir
             );
-            if (out_gfa.empty() && out_gfa_noseq.empty() && out_gfa_hap1.empty() && out_gfa_hap2.empty()) std::vector<carina::v10::ContigLayout>().swap(asm_out.all_layouts);
+            if (!want_any_gfa) std::vector<carina::v10::ContigLayout>().swap(asm_out.all_layouts);
             for (auto& p : joins) {
                 const int kt = (p.contig < contig_flipped.size()) ? (int)contig_flipped[p.contig] : -1;
                 carina::v10::relocate(p, asm_out.all_contigs[p.contig], nullptr, kt);
@@ -1034,6 +1140,54 @@ static int run(int argc, char** argv) {
             }
         }
         const auto instead = short_reads_instead(asm_out.all_contigs);
+        // For a GFA: the reads that make up each contig, by the names that the input has for them, and where on the finished contig they lie.
+        struct ReadTile { uint32_t source; bool turned; carina::v10::ReadOnContig at; }; // `turned`: against the read of the input
+        std::vector<std::vector<ReadTile>> tiles;
+        std::vector<carina::v10::ReadSource> sources;
+        if (want_any_gfa && !instead) {
+            std::vector<uint32_t> wanted;
+            for (const auto& l : asm_out.all_layouts) for (const auto& lr : l.reads) wanted.push_back(lr.rid);
+            std::sort(wanted.begin(), wanted.end());
+            wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+            if (!carina::v10::find_sources(read_paths, raw_store, wanted, n_threads, sources)) {
+                std::cerr << "[ERROR] The input has changed since it was read first: the names of the reads cannot be told.\n";
+                raw_store.close_mapping();
+                short_store.close_mapping();
+                cleanup_tmp();
+                return 2;
+            }
+            const carina::v10::ReadsOnContigs on(asm_out.all_contigs, ext_spec.emp_eps_hpc, (double)raw_store.total_raw_bases / (double)std::max<size_t>(1, raw_store.size()), n_threads);
+            tiles.resize(asm_out.all_layouts.size());
+            std::vector<std::pair<uint32_t, uint32_t>> jobs; // contig, read
+            for (uint32_t c = 0; c < tiles.size(); ++c) {
+                tiles[c].resize(asm_out.all_layouts[c].reads.size());
+                for (uint32_t i = 0; i < tiles[c].size(); ++i) jobs.push_back({c, i});
+            }
+            #pragma omp parallel num_threads(n_threads)
+            {
+                std::string read;
+                #pragma omp for schedule(dynamic, 64)
+                for (size_t j = 0; j < jobs.size(); ++j) {
+                    const auto [c, i] = jobs[j];
+                    const auto& lr = asm_out.all_layouts[c].reads[i];
+                    const bool contig_turned = c < terminal_span.flipped.size() && terminal_span.flipped[c] != 0u, rc = (lr.rc != 0u) != contig_turned;
+                    const auto source = (uint32_t)(std::lower_bound(wanted.begin(), wanted.end(), lr.rid) - wanted.begin());
+                    raw_store.decode_seq(lr.rid, read);
+                    if (rc) read = carina::revcomp(read);
+                    const auto& [was, places] = laid[c];
+                    const double now = (double)asm_out.all_contigs[c].seq.size(), scale = now / std::max(1.0, was);
+                    const int64_t about = asm_out.all_contigs[c].is_circular ? -1 : std::llround(contig_turned ? now - scale * places[i].second : scale * places[i].first);
+                    ReadTile& t = tiles[c][i];
+                    t.source = source;
+                    t.turned = rc != sources[source].flipped;
+                    t.at = on.find(c, read, about);
+                    if (t.turned) t.at = {t.at.beg, t.at.end, (int32_t)read.size() - t.at.to, (int32_t)read.size() - t.at.from};
+                    t.at.from += (int32_t)sources[source].from;
+                    t.at.to += (int32_t)sources[source].from;
+                }
+            }
+        }
+        decltype(laid)().swap(laid);
         raw_store.close_mapping();
         short_store.close_mapping();
         if (instead) {
@@ -1085,7 +1239,6 @@ static int run(int argc, char** argv) {
         }
 
         // Build & write post-polish, post-Hi-C GFA v1.0 with rd:i:, KC:i:, dp:f:, cc:i:, hp:i:, circular L links, and A read-tiling lines!
-        const bool want_any_gfa = !out_gfa.empty() || !out_gfa_noseq.empty() || !out_gfa_hap1.empty() || !out_gfa_hap2.empty();
         if (want_any_gfa) {
             std::vector<uint8_t> in_h1(asm_out.all_contigs.size(), 0u), in_h2(asm_out.all_contigs.size(), 0u);
             for (const auto& c : asm_out.hap1_contigs) if (c.source >= 0 && (size_t)c.source < in_h1.size()) in_h1[(size_t)c.source] = 1u;
@@ -1114,19 +1267,13 @@ static int run(int argc, char** argv) {
                     const uint8_t cc = (uint8_t)std::clamp(c.dosage, 1, 3);
                     segs.push_back({c.name, c.seq, (float)std::max(0.0, c.mean_depth), cc, hp});
                     if (c.is_circular) links.push_back({c.name, '+', c.name, '+', 0});
-                    const size_t lay_idx = (c.source >= 0 && (size_t)c.source < asm_out.all_layouts.size())
-                        ? (size_t)c.source : (i < asm_out.all_layouts.size() ? i : SIZE_MAX);
-                    if (lay_idx != SIZE_MAX) {
-                        const bool fl = (lay_idx < terminal_span.flipped.size() && terminal_span.flipped[lay_idx] != 0u) ^ c.turned;
-                        const uint64_t clen = (uint64_t)c.seq.size();
-                        for (const auto& lr : asm_out.all_layouts[lay_idx].reads) {
-                            const int64_t b0 = std::max<int64_t>(0, lr.c_beg);
-                            const int64_t e0 = std::max<int64_t>(b0, lr.c_end);
-                            const uint64_t span = (uint64_t)(e0 - b0);
-                            const uint64_t pos = fl ? (clen > (uint64_t)e0 ? clen - (uint64_t)e0 : 0ULL) : std::min(clen, (uint64_t)b0);
-                            const char ori = ((lr.rc != 0u) ^ fl) ? '-' : '+';
-                            aligns.push_back({c.name, pos, ori, lr.rid, 0u, (uint32_t)std::min<uint64_t>(span, UINT32_MAX)});
-                        }
+                    const size_t lay_idx = (c.source >= 0 && (size_t)c.source < tiles.size())
+                        ? (size_t)c.source : (i < tiles.size() ? i : SIZE_MAX);
+                    if (lay_idx == SIZE_MAX) continue;
+                    const int64_t clen = (int64_t)c.seq.size();
+                    for (const auto& t : tiles[lay_idx]) {
+                        const int64_t pos = !c.turned ? t.at.beg : c.is_circular ? (2 * clen - t.at.end % clen) % clen : clen - t.at.end;
+                        aligns.push_back({c.name, (uint64_t)std::max<int64_t>(0, pos), t.turned != c.turned ? '-' : '+', &sources[t.source].name, (uint32_t)t.at.from, (uint32_t)t.at.to});
                     }
                 }
                 return carina::v10::write_gfa1(path, segs, links, noseq, &aligns);
@@ -1150,7 +1297,7 @@ static int run(int argc, char** argv) {
         if (write_ok && !out_hap2.empty())    write_ok = carina::v10::write_fasta_records(out_hap2, asm_out.hap2_contigs);
         write_ok = write_ok && haps_dir_ok;
         if (write_ok && !out_haps_dir.empty()) {
-            const bool gz_out = out_fa.size() >= 3 && out_fa.substr(out_fa.size() - 3) == ".gz";
+            const bool gz_out = carina::v10::has_gz_suffix(out_fa);
             const std::string ext = gz_out ? ".fa.gz" : ".fa";
             if (asm_out.inferred_ploidy == 2 && infer_owners) { // Stage E may have moved contigs
                 asm_out.haplotypes = {asm_out.hap1_contigs, asm_out.hap2_contigs};
